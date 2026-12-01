@@ -184,15 +184,20 @@ def test_vercelignore_is_an_allow_list_without_secrets_or_the_seed():
     assert not allowed & {".env", "dataset", "infra", "tmp"}
 
 
-def test_dashboard_and_five_alarms(templates):
+def test_dashboard_and_six_alarms(templates):
     templates["O"].resource_count_is("AWS::CloudWatch::Dashboard", 1)
-    templates["O"].resource_count_is("AWS::CloudWatch::Alarm", 5)
+    templates["O"].resource_count_is("AWS::CloudWatch::Alarm", 6)
     body = json.dumps(templates["O"].to_json())
     for widget in ("1. Warehouse queries", "2. Tool error rate", "3. Latency", "4. Tokens", "5. Cold starts", "6. Questions per day", "7. Canary"):
         assert widget in body
     # The one alarm about being wrong: a single canary failure in a day trips it.
     templates["O"].has_resource_properties("AWS::CloudWatch::Alarm", Match.object_like({
         "MetricName": "CanaryFailures", "Threshold": 1, "ComparisonOperator": "GreaterThanOrEqualToThreshold",
+    }))
+    # One audit row that could not be written is one too many to stay quiet about.
+    templates["O"].has_resource_properties("AWS::CloudWatch::Alarm", Match.object_like({
+        "MetricName": "AuditWriteFailures", "Threshold": 1, "ComparisonOperator": "GreaterThanOrEqualToThreshold",
+        "Dimensions": [{"Name": "Component", "Value": "mcp"}],
     }))
 
 

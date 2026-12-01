@@ -3,7 +3,7 @@
 -- (tables, data, grants, the row access policy) is done by the loader user,
 -- with `python infra/snowflake/load.py`.
 --
--- Rendered by infra/snowflake/bootstrap.py, which fills in the two public
+-- Rendered by infra/snowflake/bootstrap.py, which fills in the public
 -- keys. Public keys are not secrets; the matching private keys never leave
 -- the machine that generated them.
 
@@ -25,18 +25,23 @@ CREATE WAREHOUSE IF NOT EXISTS CITYPULSE_WH
 CREATE DATABASE IF NOT EXISTS CITYPULSE_311;
 
 -- CITYPULSE_LOADER owns the database and builds everything in it.
--- CITYPULSE_RO is what the agent runs as: SELECT on ANALYTICS, INSERT on the
--- query log, nothing else (granted by the loader once the objects exist).
+-- CITYPULSE_RO is what the agent's queries run as: SELECT on ANALYTICS and
+-- nothing to write (granted by the loader once the objects exist).
+-- CITYPULSE_AUDIT_WRITER is what the agent writes its query log and feedback
+-- as, on a connection of its own: INSERT on those two tables, no SELECT.
 -- CITYPULSE_TENANT_DEMO exists to prove the row access policy: it sees one tenant.
 CREATE ROLE IF NOT EXISTS CITYPULSE_LOADER;
 CREATE ROLE IF NOT EXISTS CITYPULSE_RO;
+CREATE ROLE IF NOT EXISTS CITYPULSE_AUDIT_WRITER;
 CREATE ROLE IF NOT EXISTS CITYPULSE_TENANT_DEMO;
 GRANT ROLE CITYPULSE_LOADER TO ROLE SYSADMIN;
 GRANT ROLE CITYPULSE_RO TO ROLE SYSADMIN;
+GRANT ROLE CITYPULSE_AUDIT_WRITER TO ROLE SYSADMIN;
 GRANT ROLE CITYPULSE_TENANT_DEMO TO ROLE SYSADMIN;
 
 GRANT USAGE ON WAREHOUSE CITYPULSE_WH TO ROLE CITYPULSE_LOADER;
 GRANT USAGE ON WAREHOUSE CITYPULSE_WH TO ROLE CITYPULSE_RO;
+GRANT USAGE ON WAREHOUSE CITYPULSE_WH TO ROLE CITYPULSE_AUDIT_WRITER;
 GRANT USAGE ON WAREHOUSE CITYPULSE_WH TO ROLE CITYPULSE_TENANT_DEMO;
 GRANT OWNERSHIP ON DATABASE CITYPULSE_311 TO ROLE CITYPULSE_LOADER COPY CURRENT GRANTS;
 
@@ -46,14 +51,28 @@ CREATE USER IF NOT EXISTS CITYPULSE_LOADER_SVC
   DEFAULT_ROLE = CITYPULSE_LOADER
   DEFAULT_WAREHOUSE = CITYPULSE_WH
   RSA_PUBLIC_KEY = '{{LOADER_PUBLIC_KEY}}';
+-- DEFAULT_SECONDARY_ROLES = (): left unset it is ('ALL') (the 2024_08
+-- bundle), and every role granted to the user then counts on each statement,
+-- whichever role the session named. The agent also turns them off per
+-- connection; this is the same thing said where the user is defined.
 CREATE USER IF NOT EXISTS CITYPULSE_RO_SVC
   TYPE = SERVICE
   DEFAULT_ROLE = CITYPULSE_RO
   DEFAULT_WAREHOUSE = CITYPULSE_WH
+  DEFAULT_SECONDARY_ROLES = ()
   RSA_PUBLIC_KEY = '{{RO_PUBLIC_KEY}}';
+-- A user of its own for the audit writes, so the user that runs queries
+-- cannot take the writer role under any session setting.
+CREATE USER IF NOT EXISTS CITYPULSE_AUDIT_SVC
+  TYPE = SERVICE
+  DEFAULT_ROLE = CITYPULSE_AUDIT_WRITER
+  DEFAULT_WAREHOUSE = CITYPULSE_WH
+  DEFAULT_SECONDARY_ROLES = ()
+  RSA_PUBLIC_KEY = '{{AUDIT_PUBLIC_KEY}}';
 
 GRANT ROLE CITYPULSE_LOADER TO USER CITYPULSE_LOADER_SVC;
 GRANT ROLE CITYPULSE_RO TO USER CITYPULSE_RO_SVC;
+GRANT ROLE CITYPULSE_AUDIT_WRITER TO USER CITYPULSE_AUDIT_SVC;
 -- The agent's user may also take the demo role, so the policy can be shown
 -- working through the same connection the agent uses.
 GRANT ROLE CITYPULSE_TENANT_DEMO TO USER CITYPULSE_RO_SVC;

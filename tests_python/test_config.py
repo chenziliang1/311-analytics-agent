@@ -353,6 +353,45 @@ class TestConfig:
         refused = parse_roles(committed["TENANT_CROSS_TENANT_ROLES"]) | SYSTEM_ROLES | {committed["SNOWFLAKE_ROLE"]}
         assert len(policy) >= 4 and policy <= refused, policy - refused
 
+    def test_the_audit_role_is_off_by_default_and_in_the_committed_defaults(self):
+        from dotenv import dotenv_values
+
+        from agent_app.paths import path_enum
+
+        assert Config().snowflake_audit_role is None
+        committed = dotenv_values(path_enum.path_env_defaults)
+        # Turning it on is a rollout with warehouse steps, not a default.
+        assert committed["SNOWFLAKE_AUDIT_ROLE"] == "" and committed["SNOWFLAKE_AUDIT_USER"] == ""
+
+    def test_the_audit_role_is_read_from_the_environment(self, monkeypatch):
+        monkeypatch.setenv("SNOWFLAKE_ROLE", "SHOP_RO")
+        monkeypatch.setenv("SNOWFLAKE_USER", "SHOP_RO_SVC")
+        monkeypatch.setenv("SNOWFLAKE_AUDIT_ROLE", "SHOP_AUDIT_WRITER")
+        monkeypatch.setenv("SNOWFLAKE_AUDIT_USER", "SHOP_AUDIT_SVC")
+        monkeypatch.setenv("SNOWFLAKE_AUDIT_PRIVATE_KEY_PATH", "~/keys/audit.p8")
+        config = Config.new_from_env_var()
+        assert (config.snowflake_audit_role, config.snowflake_audit_user) == ("SHOP_AUDIT_WRITER", "SHOP_AUDIT_SVC")
+        assert config.snowflake_audit_private_key_path == "~/keys/audit.p8"
+
+    def test_an_audit_role_that_is_the_query_role_splits_nothing(self):
+        with pytest.raises(ValueError, match="splits nothing"):
+            Config(snowflake_role="SHOP_RO", snowflake_audit_role="shop_ro")
+        with pytest.raises(ValueError, match="SNOWFLAKE_AUDIT_ROLE"):
+            Config(snowflake_role="SHOP_RO", snowflake_audit_role="SHOP AUDIT; DROP")
+
+    def test_an_audit_user_or_key_needs_the_role_and_each_other(self):
+        split = dict(snowflake_role="SHOP_RO", snowflake_user="SHOP_RO_SVC", snowflake_audit_role="SHOP_AUDIT_WRITER")
+        # The same user holding both roles: allowed, and it needs no second key.
+        assert Config(**split).snowflake_audit_user is None
+        assert Config(**split, snowflake_audit_user="shop_ro_svc").snowflake_audit_role
+        assert Config(**split, snowflake_audit_user="SHOP_AUDIT_SVC", snowflake_audit_private_key_path="k.p8")
+        with pytest.raises(ValueError, match="go together"):
+            Config(**split, snowflake_audit_user="SHOP_AUDIT_SVC")
+        with pytest.raises(ValueError, match="go together"):
+            Config(**split, snowflake_audit_private_key="-----BEGIN PRIVATE KEY-----")
+        with pytest.raises(ValueError, match="SNOWFLAKE_AUDIT_ROLE is not"):
+            Config(snowflake_role="SHOP_RO", snowflake_audit_user="SHOP_AUDIT_SVC")
+
     def test_unknown_sql_writer_provider(self):
         with pytest.raises(ValueError, match="SQL_WRITER_PROVIDER"):
             Config(sql_writer_provider="llama")

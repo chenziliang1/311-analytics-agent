@@ -1,0 +1,35 @@
+-- The audit writer, for an account bootstrapped before it existed.
+-- Run once in a Snowsight worksheet as ACCOUNTADMIN. A new account gets all
+-- of this from bootstrap.sql.template and does not need this file.
+--
+-- Rendered by infra/snowflake/bootstrap.py, which fills in the public key.
+-- Nothing here changes what the agent can do today: the loader grants the
+-- new role its INSERT (`load.py --step secure`), and CITYPULSE_RO keeps its
+-- own until `load.py --step audit-revoke`.
+
+USE ROLE ACCOUNTADMIN;
+
+-- INSERT on the query log and feedback, no SELECT on anything (granted by
+-- the loader). An INSERT needs a warehouse, which only an admin can grant.
+CREATE ROLE IF NOT EXISTS CITYPULSE_AUDIT_WRITER;
+GRANT ROLE CITYPULSE_AUDIT_WRITER TO ROLE SYSADMIN;
+GRANT USAGE ON WAREHOUSE CITYPULSE_WH TO ROLE CITYPULSE_AUDIT_WRITER;
+
+-- A user of its own, so the user that runs queries cannot take the role.
+CREATE USER IF NOT EXISTS CITYPULSE_AUDIT_SVC
+  TYPE = SERVICE
+  DEFAULT_ROLE = CITYPULSE_AUDIT_WRITER
+  DEFAULT_WAREHOUSE = CITYPULSE_WH
+  DEFAULT_SECONDARY_ROLES = ()
+  RSA_PUBLIC_KEY = '{{AUDIT_PUBLIC_KEY}}';
+GRANT ROLE CITYPULSE_AUDIT_WRITER TO USER CITYPULSE_AUDIT_SVC;
+
+-- Left unset this is ('ALL') (the 2024_08 bundle): every role granted to the
+-- agent's user would count on each statement, whichever role it connected as.
+ALTER USER CITYPULSE_RO_SVC SET DEFAULT_SECONDARY_ROLES = ();
+
+-- What to read in the output: DEFAULT_SECONDARY_ROLES is [] for both users,
+-- and CITYPULSE_RO_SVC holds CITYPULSE_RO and CITYPULSE_TENANT_DEMO only.
+DESC USER CITYPULSE_RO_SVC;
+DESC USER CITYPULSE_AUDIT_SVC;
+SHOW GRANTS TO USER CITYPULSE_RO_SVC;

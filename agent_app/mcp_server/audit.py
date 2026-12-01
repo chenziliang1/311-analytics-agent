@@ -43,7 +43,27 @@ VALUES
 """
 
 
-def warehouse_audit_log(engine, pool=None):
+#: The metric a failed QUERY_LOG or FEEDBACK insert counts under.
+WRITE_FAILURES_METRIC = "AuditWriteFailures"
+
+
+def count_write_failures(metrics) -> T.Callable[[Exception], None]:
+    """
+    The ``on_error`` the warehouse sinks get: one count per insert that failed.
+
+    The answer has already gone out by then and nothing else looks at the
+    insert, so without the count a role that lost its INSERT loses every audit
+    row from then on with a line in a log nobody is reading. An alarm sits on
+    this metric.
+    """
+
+    def count(error: Exception) -> None:
+        metrics.put(WRITE_FAILURES_METRIC, 1)
+
+    return count
+
+
+def warehouse_audit_log(engine, pool=None, on_error: T.Callable[[Exception], None] | None = None):
     """
     An audit sink that inserts each record into the warehouse's QUERY_LOG.
 
@@ -51,6 +71,13 @@ def warehouse_audit_log(engine, pool=None):
     ended. Written from a background thread, because an audit insert is a
     second round trip to the warehouse and must never make an answer slower
     or fail it.
+
+    :param engine: An engine, or a function returning one. A function is
+        called per insert, inside the same guard: an engine that cannot be
+        built (the audit user's key is not there yet) is then a failed,
+        counted insert, not a query tool that does not start.
+    :param on_error: Called with the exception when an insert fails, after the
+        stderr line. The failure is still never raised.
     """
     import concurrent.futures
     import uuid
@@ -62,10 +89,15 @@ def warehouse_audit_log(engine, pool=None):
 
     def insert(row: dict) -> None:
         try:
-            with engine.begin() as conn:
+            with (engine() if callable(engine) else engine).begin() as conn:
                 conn.execute(statement, row)
-        except Exception as e:  # pragma: no cover - logged, never raised
-            print(f"[Audit] QUERY_LOG insert failed: {type(e).__name__}: {e}", file=sys.stderr)
+        except Exception as e:  # logged and counted, never raised
+            print(f"[Audit] QUERY_LOG insert failed: {type(e).__name__}: {e}", file=sys.stderr, flush=True)
+            if on_error is not None:
+                try:
+                    on_error(e)
+                except Exception:  # pragma: no cover
+                    pass
 
     def write(record: dict) -> None:
         row = {
