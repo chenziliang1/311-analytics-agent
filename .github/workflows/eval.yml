@@ -6,7 +6,8 @@
 # Spends real money and reads the real warehouse, so it needs two repository
 # secrets: ANTHROPIC_API_KEY, and SNOWFLAKE_PRIVATE_KEY (the PEM text of
 # ~/.snowflake/citypulse/ro_rsa_key.p8). Without them the job says so and
-# passes.
+# passes. A third, SNOWFLAKE_AUDIT_PRIVATE_KEY (audit_rsa_key.p8), lets the
+# run's queries reach the query log.
 name: eval
 
 on:
@@ -49,6 +50,9 @@ jobs:
       OPENAI_API_KEY: ${{ secrets.OPENAI_API_KEY }}
       GOOGLE_API_KEY: ${{ secrets.GOOGLE_API_KEY }}
       SNOWFLAKE_PRIVATE_KEY: ${{ secrets.SNOWFLAKE_PRIVATE_KEY }}
+      # The audit writer's: the tools run in this job and log each query.
+      # Without it the eval still runs and its audit rows are lost.
+      SNOWFLAKE_AUDIT_PRIVATE_KEY: ${{ secrets.SNOWFLAKE_AUDIT_PRIVATE_KEY }}
       # Not in .env.defaults: each place the agent runs says whether users
       # are scoped. Here it is the agent itself asking, as the service role.
       TENANT_SCOPE: "off"
