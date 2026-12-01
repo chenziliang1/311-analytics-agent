@@ -124,6 +124,18 @@ def _build_default_deps() -> WarehouseDeps:  # pragma: no cover - needs a databa
             ),
         )
 
+    verify_role = lambda role: None  # noqa: E731
+    if tenant_access.enabled:
+        import sys
+
+        from ..tenant_check import RoleVerifier
+
+        verify_role = RoleVerifier(
+            one.engine,
+            tenant_access.internal_role,
+            on_error=lambda e: print(f"[TenantAccess] role check failed: {e}", file=sys.stderr),
+        )
+
     switches = lambda: NO_SWITCHES  # noqa: E731
     if one.config.switch_table:
         import sys
@@ -147,6 +159,7 @@ def _build_default_deps() -> WarehouseDeps:  # pragma: no cover - needs a databa
         dialect="postgres",
         target_dialect=one.sql_dialect,
         tenant_access=tenant_access,
+        verify_role=verify_role,
         fast_path=one.config.fast_path,
         writer=model_writer(
             one.sql_writer_model,

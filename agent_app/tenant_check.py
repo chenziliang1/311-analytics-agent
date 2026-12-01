@@ -12,11 +12,18 @@ same question -- how many tenants do you see -- and says which of those it is.
 A map that names the service role itself is a failure without asking: the
 agent refuses that user (TenantAccess.role_for).
 
-Run by hand (``agent-app check-tenant-roles``), never at startup: it changes
-nothing about how the agent scopes a query.
+Twice over. ``agent-app check-tenant-roles`` asks every mapped role at once,
+by hand, and reports. :class:`RoleVerifier` is the agent asking for itself:
+the first time a role is about to run someone's query, and again when the
+answer is a few minutes old, it asks that one role and refuses the user if
+the role cannot be taken, sees nothing, or sees everything. Not at startup:
+a role table changes while the process runs, and one bad row should cost
+that row's users their answers, not everyone theirs.
 """
 
 import dataclasses
+import time
+import typing as T
 
 from . import sql_utils
 from .tenant_access import NOT_CONFIGURED, TenantAccess, same_role
@@ -117,6 +124,75 @@ def check_tenant_roles(engine, access: TenantAccess) -> TenantRoleReport:
     return TenantRoleReport(
         enabled=True, service_tenants=service, checks=checks, internal_users=sorted(access.internal_users)
     )
+
+
+class RoleVerifier:
+    """
+    ``verifier(role)``: why ``role`` may not run a user's query, or None.
+
+    Asked of the warehouse, not of the configuration: the role is switched
+    to and counted, and the count compared with the service role's own. A
+    verdict is kept for ``ttl_seconds`` -- a refusal as long as a pass, so a
+    fixed mapping starts working within the TTL and a role that was widened
+    stops within it. What could not be asked is never kept and is refused:
+    not knowing what a role sees is no reason to run a query as it.
+
+    Two things it cannot tell apart, and lets through: a warehouse where the
+    service role itself sees one tenant (a scoped role seeing "all one" is
+    right), and one where it sees none (nothing to compare with, and nothing
+    to leak).
+    """
+
+    def __init__(
+        self,
+        engine,
+        internal_role: str | None,
+        ttl_seconds: float = 300.0,
+        clock: T.Callable[[], float] = time.monotonic,
+        on_error: T.Callable[[str], None] | None = None,
+    ):
+        self._engine = engine
+        self._internal_role = internal_role
+        self._ttl = ttl_seconds
+        self._clock = clock
+        self._on_error = on_error
+        self._service: tuple[float, int] | None = None
+        self._verdicts: dict[str, tuple[float, str | None]] = {}
+
+    def _fresh(self, kept: tuple[float, T.Any] | None, now: float) -> bool:
+        return kept is not None and now - kept[0] < self._ttl
+
+    def _failed(self, what: str, error: str) -> str:
+        # The warehouse's message goes to the log; the user is told only that
+        # the check did not happen.
+        if self._on_error is not None:
+            self._on_error(f"{what}: {error}")
+        return what
+
+    def __call__(self, role: str) -> str | None:
+        now = self._clock()
+        kept = self._verdicts.get(role)
+        if self._fresh(kept, now):
+            return kept[1]
+        if not self._fresh(self._service, now):
+            service, error = _count(self._engine)
+            if error:
+                return self._failed("tenant scope could not be verified in the warehouse", error)
+            self._service = (now, service)
+        service = self._service[1]
+        if service == 0:
+            return None
+        tenants, error = _count(self._engine, role=role, restore_role=self._internal_role)
+        if error:
+            return self._failed(f"the warehouse role {role} could not be used", error)
+        if tenants == 0:
+            verdict = f"the warehouse role {role} {NO_TENANT}"
+        elif tenants == service and service > 1:
+            verdict = f"the warehouse role {role} {EVERY_TENANT}; it may not run a user's query"
+        else:
+            verdict = None
+        self._verdicts[role] = (now, verdict)
+        return verdict
 
 
 def render(report: TenantRoleReport, internal_role: str | None = None) -> str:

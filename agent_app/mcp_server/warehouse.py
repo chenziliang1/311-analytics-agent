@@ -50,6 +50,10 @@ class WarehouseDeps:
     tenant_access: TenantAccess = dataclasses.field(
         default_factory=lambda: TenantAccess(internal_role=None)
     )
+    #: Why a mapped role may not run a user's query, or None: asked before the
+    #: first query runs as it (tenant_check.RoleVerifier). The map checks the
+    #: role's name; this is where the warehouse is asked what the role sees.
+    verify_role: T.Callable[[str], str | None] = lambda role: None
     #: Compile a plain metric question from the semantic layer instead of
     #: asking the writer (semantic_layer.fast_path). Off until the eval says
     #: the gate is right.
@@ -198,9 +202,10 @@ def run_as_for(deps: WarehouseDeps, user_id: str | None) -> tuple[dict, str | No
     How ``user_id``'s reads run: ``fetch_rows`` keyword arguments, or why they
     may not run at all.
 
-    Decided before any SQL is written, by the tenant access configuration and
-    whether the warehouse can switch roles at all; a user whose queries would
-    have to run unscoped is refused instead.
+    Decided before any SQL is written, by the tenant access configuration,
+    whether the warehouse can switch roles at all, and what the warehouse
+    says the role sees; a user whose queries would have to run unscoped, or
+    as a role that is not scoped, is refused instead.
     """
     decision = deps.tenant_access.role_for(user_id)
     if decision.refused:
@@ -212,6 +217,9 @@ def run_as_for(deps: WarehouseDeps, user_id: str | None) -> tuple[dict, str | No
         role_statements(deps.engine.dialect.name, **run_as)
     except ValueError as e:
         return {}, str(e)
+    refused = deps.verify_role(decision.role)
+    if refused:
+        return {}, refused
     return run_as, None
 
 

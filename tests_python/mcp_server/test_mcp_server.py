@@ -726,6 +726,26 @@ class TestTenantScope:
         assert fetches == [] and writer.requests == []
         assert log[0]["status"] == "blocked"
 
+    def test_a_role_the_warehouse_check_refuses_runs_nothing(self, engine, registry, fetches):
+        """The role's name is fine and the map is right; what the role sees is not."""
+        writer, log, asked = ScriptedWriter(sql("SELECT COUNT(*) AS n FROM widget")), [], []
+
+        def verify(role):
+            asked.append(role)
+            return f"the warehouse role {role} sees every tenant; it may not run a user's query"
+
+        deps = dataclasses.replace(
+            self.scoped_deps(engine, registry, writer, log, user_roles={"ada": "SHOP_ADMIN"},
+                             internal_users=frozenset({"bo"})),
+            verify_role=verify,
+        )
+        out = answer(deps, "how many widgets", user_id="ada")
+        assert out.status == "blocked" and "SHOP_ADMIN sees every tenant" in out.warning
+        assert asked == ["SHOP_ADMIN"] and fetches == [] and writer.requests == []
+        assert log[0]["status"] == "blocked"
+        # An internal user switches to no role, so there is none to ask about.
+        assert answer(deps, "how many widgets", user_id="bo").status == "ok" and asked == ["SHOP_ADMIN"]
+
     def test_a_compiled_query_runs_as_the_users_role_too(self, engine, registry, fetches):
         """The fast path skips the writer, not the role."""
         writer = ScriptedWriter()
