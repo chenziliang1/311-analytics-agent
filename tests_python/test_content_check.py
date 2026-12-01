@@ -179,6 +179,14 @@ class TestCheckSemanticLayer:
         assert not cc.check_semantic_layer(report, {"part"})
         assert "'widget'" in report.errors[0]
 
+    def test_a_metric_the_guard_would_refuse_fails(self, monkeypatch, tmp_path):
+        use_tmp_repo(monkeypatch, tmp_path)
+        metric = tmp_path / "data" / "semantic_layer" / "metrics" / "widget_count.yml"
+        metric.write_text(WIDGET_METRIC_YML.replace("COUNT(*)", "COUNT(*) * RANDOM()"), encoding="utf-8")
+        report = cc.Report()
+        assert not cc.check_semantic_layer(report, {"widget"})
+        assert "metric 'widget_count' calls random()" in report.errors[0]
+
     def test_empty_layer_fails(self, monkeypatch, tmp_path):
         use_tmp_repo(monkeypatch, tmp_path)
         (tmp_path / "data" / "semantic_layer" / "metrics" / "widget_count.yml").unlink()
@@ -461,6 +469,16 @@ class TestHeldOutCases:
         (tmp_path / "data" / "eval" / "holdout" / "colleague.yml").write_text(self.HOLDOUT, encoding="utf-8")
         report = cc.Report()
         assert cc.check_golden_cases(report) and report.errors == []
+
+    def test_a_reference_query_the_guard_would_refuse_fails(self, monkeypatch, tmp_path):
+        use_tmp_repo(monkeypatch, tmp_path)
+        (tmp_path / "data" / "eval" / "holdout").mkdir()
+        (tmp_path / "data" / "eval" / "holdout" / "colleague.yml").write_text(
+            self.HOLDOUT.replace("COUNT(*)", "MD5(COUNT(*)::text)"), encoding="utf-8"
+        )
+        report = cc.Report()
+        assert not cc.check_golden_cases(report)
+        assert "case 'H01' calls md5()" in report.errors[0]
 
     def test_an_id_shared_with_the_golden_set_fails(self, monkeypatch, tmp_path):
         use_tmp_repo(monkeypatch, tmp_path)
