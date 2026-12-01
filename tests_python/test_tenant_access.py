@@ -6,7 +6,14 @@ Who runs as which role. Fictional roles throughout.
 
 import pytest
 
-from agent_app.tenant_access import NOT_CONFIGURED, TenantAccess, check_role_name, parse_role_map, parse_scope
+from agent_app.tenant_access import (
+    NOT_CONFIGURED,
+    RoleDirectory,
+    TenantAccess,
+    check_role_name,
+    parse_role_map,
+    parse_scope,
+)
 
 
 def test_scope_switched_off_switches_nothing():
@@ -54,10 +61,53 @@ def test_mapped_user_runs_as_their_role():
     assert (decision.role, decision.switch, decision.refused) == ("SHOP_PLANT_NORTH", True, None)
 
 
-def test_a_user_mapped_to_the_internal_role_needs_no_switch():
-    access = TenantAccess(internal_role="SHOP_RO", user_roles={"bo": "SHOP_RO"})
+def test_an_internal_user_runs_as_the_connection_with_no_switch():
+    access = TenantAccess(internal_role="SHOP_RO", internal_users=frozenset({"bo"}))
+    assert access.enabled
     decision = access.role_for("bo")
-    assert (decision.role, decision.switch) == ("SHOP_RO", False)
+    assert (decision.role, decision.switch, decision.refused) == ("SHOP_RO", False, None)
+    # Naming the analysts scopes everyone else: with no map for them, refused.
+    assert access.role_for("ada").refused and access.role_for(None).refused
+    assert access.role_for("Bo").refused  # logins are matched as written, like the map
+
+
+@pytest.mark.parametrize("role", ["SHOP_RO", "shop_ro", "Shop_Ro"])
+def test_the_map_cannot_hand_out_the_internal_role(role):
+    """
+    One wrong role in one row must not make a customer's user an analyst over
+    every tenant; the warehouse folds case, so the spelling does not matter.
+    """
+    access = TenantAccess(internal_role="SHOP_RO", user_roles={"bo": role})
+    decision = access.role_for("bo")
+    assert (decision.role, decision.switch) == (None, False)
+    assert "service role" in decision.refused and "TENANT_INTERNAL_USERS" in decision.refused
+
+
+def test_a_default_of_the_internal_role_refuses_everyone_unmapped():
+    access = TenantAccess(internal_role="SHOP_RO", user_roles={"ada": "SHOP_PLANT_NORTH"}, default_role="SHOP_RO")
+    assert access.role_for("ada").role == "SHOP_PLANT_NORTH"
+    assert "service role" in access.role_for("cy").refused and "service role" in access.role_for(None).refused
+
+
+def test_a_role_table_row_cannot_hand_out_the_internal_role():
+    """Whoever may write the role table decides which tenant a user sees, not whether they see all of them."""
+    rows = RoleDirectory(lambda: [("ada", "SHOP_PLANT_NORTH"), ("mallory", "SHOP_RO")])
+    access = TenantAccess(internal_role="SHOP_RO", user_roles=rows, configured=True)
+    assert access.role_for("ada").role == "SHOP_PLANT_NORTH"
+    assert "service role" in access.role_for("mallory").refused
+
+
+def test_with_no_internal_role_nothing_is_mistaken_for_it():
+    """PostgreSQL: the connection has no role to name, so no mapped role can be it."""
+    access = TenantAccess(internal_role=None, user_roles={"ada": "SHOP_PLANT_NORTH"})
+    assert access.role_for("ada").role == "SHOP_PLANT_NORTH"
+
+
+def test_parse_logins():
+    from agent_app.tenant_access import parse_logins
+
+    assert parse_logins(" alice, Bob ,,") == frozenset({"alice", "Bob"})
+    assert parse_logins(None) == parse_logins("") == frozenset()
 
 
 def test_unmapped_user_gets_the_default_role():

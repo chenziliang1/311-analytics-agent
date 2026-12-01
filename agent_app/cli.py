@@ -196,8 +196,9 @@ class Cli:
         finds out by asking.
 
         Fails on a role the service user cannot take, a role that sees no
-        tenant (the row access policy has nothing for it), and any role but
-        the service role's own that sees every tenant. With scoping off
+        tenant (the row access policy has nothing for it), a role that sees
+        every tenant, and a map that names the service role itself (the way
+        to every tenant is TENANT_INTERNAL_USERS). With scoping off
         (TENANT_SCOPE=off, the deployed default) it checks nothing and exits
         0; with nothing configured at all it fails, since every query would
         be refused. Read-only.

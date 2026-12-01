@@ -713,9 +713,18 @@ class TestTenantScope:
 
     def test_an_internal_user_switches_nothing(self, engine, registry, fetches):
         deps = self.scoped_deps(engine, registry, ScriptedWriter(sql("SELECT COUNT(*) AS n FROM widget")), [],
-                                user_roles={"bo": "SHOP_RO"})
-        answer(deps, "how many widgets", user_id="bo")
+                                internal_users=frozenset({"bo"}))
+        assert answer(deps, "how many widgets", user_id="bo").status == "ok"
         assert fetches == [(None, None)]
+
+    def test_a_user_mapped_to_the_service_role_is_refused_not_run_unscoped(self, engine, registry, fetches):
+        """The misconfiguration this guards: one row naming the role that sees every tenant."""
+        writer, log = ScriptedWriter(sql("SELECT COUNT(*) AS n FROM widget")), []
+        deps = self.scoped_deps(engine, registry, writer, log, user_roles={"ada": "SHOP_RO"})
+        out = answer(deps, "how many widgets", user_id="ada")
+        assert out.status == "blocked" and "service role" in out.warning
+        assert fetches == [] and writer.requests == []
+        assert log[0]["status"] == "blocked"
 
     def test_a_compiled_query_runs_as_the_users_role_too(self, engine, registry, fetches):
         """The fast path skips the writer, not the role."""

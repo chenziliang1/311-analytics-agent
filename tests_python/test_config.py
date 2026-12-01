@@ -118,6 +118,7 @@ class TestConfig:
             (dict(tenant_role_map={"ada": "SHOP_PLANT_NORTH"}), "TENANT_ROLE_MAP"),
             (dict(tenant_default_role="SHOP_GUEST"), "TENANT_DEFAULT_ROLE"),
             (dict(tenant_role_table="AUDIT.USER_ROLE_ACCESS"), "TENANT_ROLE_TABLE"),
+            (dict(tenant_internal_users=frozenset({"bo"})), "TENANT_INTERNAL_USERS"),
         ],
     )
     def test_tenant_scope_off_beside_a_map_is_an_error(self, mapping, named):
@@ -139,6 +140,35 @@ class TestConfig:
         assert access.enabled
         assert access.role_for("ada").role == "SHOP_PLANT_NORTH"
         assert access.role_for("cy").role == "SHOP_GUEST"
+
+    def test_internal_users_run_as_the_service_role_and_scope_everyone_else(self):
+        config = Config(
+            warehouse="snowflake", snowflake_role="SHOP_RO",
+            tenant_role_map={"ada": "SHOP_PLANT_NORTH"}, tenant_internal_users={"bo"},
+        )
+        access = config.tenant_access
+        bo = access.role_for("bo")
+        assert (bo.role, bo.switch, bo.refused) == ("SHOP_RO", False, None)
+        assert access.role_for("ada").role == "SHOP_PLANT_NORTH" and access.role_for("cy").refused
+        only = Config(warehouse="snowflake", snowflake_role="SHOP_RO", tenant_internal_users={"bo"}).tenant_access
+        assert only.enabled and only.role_for("ada").refused
+
+    @pytest.mark.parametrize("role", ["SHOP_RO", "shop_ro"])
+    def test_the_map_may_not_name_the_service_role(self, role):
+        """Caught when the process starts, not when that user asks their first question."""
+        with pytest.raises(ValueError, match="TENANT_ROLE_MAP maps 'ada' to the service role"):
+            Config(warehouse="snowflake", snowflake_role="SHOP_RO", tenant_role_map={"ada": role})
+
+    def test_the_default_may_not_be_the_service_role(self):
+        with pytest.raises(ValueError, match="TENANT_DEFAULT_ROLE is the service role"):
+            Config(warehouse="snowflake", snowflake_role="SHOP_RO", tenant_default_role="SHOP_RO")
+
+    def test_a_login_is_internal_or_mapped_not_both(self):
+        with pytest.raises(ValueError, match="bo is in both TENANT_INTERNAL_USERS and TENANT_ROLE_MAP"):
+            Config(
+                warehouse="snowflake", snowflake_role="SHOP_RO",
+                tenant_role_map={"bo": "SHOP_PLANT_NORTH"}, tenant_internal_users={"bo"},
+            )
 
     def test_a_role_table_is_scope_before_it_is_read(self):
         """Naming a table configures scope; an unreadable or empty table must not switch it off."""
@@ -177,12 +207,14 @@ class TestConfig:
 
     def test_tenant_map_is_read_from_the_environment(self, monkeypatch):
         monkeypatch.setenv("TENANT_SCOPE", "on")
-        monkeypatch.setenv("TENANT_ROLE_MAP", "ada=SHOP_PLANT_NORTH, bo=SHOP_RO")
+        monkeypatch.setenv("TENANT_ROLE_MAP", "ada=SHOP_PLANT_NORTH, bo=SHOP_PLANT_SOUTH")
         monkeypatch.setenv("TENANT_DEFAULT_ROLE", "")
+        monkeypatch.setenv("TENANT_INTERNAL_USERS", "cy, dee")
         config = Config.new_from_env_var()
         assert config.tenant_scope == "on"
-        assert config.tenant_role_map == {"ada": "SHOP_PLANT_NORTH", "bo": "SHOP_RO"}
+        assert config.tenant_role_map == {"ada": "SHOP_PLANT_NORTH", "bo": "SHOP_PLANT_SOUTH"}
         assert config.tenant_default_role is None
+        assert config.tenant_internal_users == frozenset({"cy", "dee"})
 
     def test_a_map_in_the_environment_beside_the_committed_off_does_not_start(self, monkeypatch):
         """The committed default is "off"; adding a map without turning scope on is caught, not ignored."""
@@ -203,7 +235,10 @@ class TestConfig:
 
         values = dotenv_values(path_enum.path_env_defaults)
         assert values["TENANT_SCOPE"] == "off"
-        assert not (values["TENANT_ROLE_MAP"] or values["TENANT_DEFAULT_ROLE"] or values["TENANT_ROLE_TABLE"])
+        assert not any(
+            values[name]
+            for name in ("TENANT_ROLE_MAP", "TENANT_DEFAULT_ROLE", "TENANT_ROLE_TABLE", "TENANT_INTERNAL_USERS")
+        )
 
     def test_unknown_sql_writer_provider(self):
         with pytest.raises(ValueError, match="SQL_WRITER_PROVIDER"):

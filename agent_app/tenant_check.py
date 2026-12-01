@@ -9,6 +9,8 @@ role the service user cannot take fails at the first query; a role the row
 access policy has no row for returns no rows and no error; a role as broad as
 the service role sees every tenant, silently. This asks each mapped role the
 same question -- how many tenants do you see -- and says which of those it is.
+A map that names the service role itself is a failure without asking: the
+agent refuses that user (TenantAccess.role_for).
 
 Run by hand (``agent-app check-tenant-roles``), never at startup: it changes
 nothing about how the agent scopes a query.
@@ -17,13 +19,14 @@ nothing about how the agent scopes a query.
 import dataclasses
 
 from . import sql_utils
-from .tenant_access import NOT_CONFIGURED, TenantAccess
+from .tenant_access import NOT_CONFIGURED, TenantAccess, same_role
 
 TENANTS = "SELECT COUNT(DISTINCT tenant_id) AS n FROM service_requests"
 
 CANNOT_TAKE = "cannot be taken"
 NO_TENANT = "maps to no tenant"
 EVERY_TENANT = "sees every tenant"
+SERVICE_ROLE = "is the service role"
 OK = "ok"
 
 
@@ -32,13 +35,13 @@ class RoleCheck:
     role: str
     #: The logins mapped to it; ``(default)`` for TENANT_DEFAULT_ROLE.
     logins: list[str]
-    #: One of CANNOT_TAKE, NO_TENANT, EVERY_TENANT, OK.
+    #: One of CANNOT_TAKE, NO_TENANT, EVERY_TENANT, SERVICE_ROLE, OK.
     outcome: str
     #: Distinct tenants the role sees, None when it could not be asked.
     tenants: int | None = None
     #: The warehouse's message when the role could not be taken.
     error: str | None = None
-    #: Wrong enough to fix. Every tenant is expected of the internal role only.
+    #: Wrong enough to fix: everything but OK.
     problem: bool = False
 
 
@@ -54,6 +57,9 @@ class TenantRoleReport:
     #: Why the service role's own count failed; then no role was asked.
     error: str | None = None
     checks: list[RoleCheck] = dataclasses.field(default_factory=list)
+    #: Logins that run as the service role (TENANT_INTERNAL_USERS): listed so
+    #: whoever reads the report sees who has every tenant, not asked anything.
+    internal_users: list[str] = dataclasses.field(default_factory=list)
 
     @property
     def problems(self) -> list[RoleCheck]:
@@ -94,20 +100,23 @@ def check_tenant_roles(engine, access: TenantAccess) -> TenantRoleReport:
         return TenantRoleReport(enabled=True, error=f"the service role's own count failed: {error}")
     checks = []
     for role, names in logins.items():
-        internal = role == access.internal_role
-        # The internal role is the connection's own: nothing to switch, as at run time.
-        run_as = {} if internal else dict(role=role, restore_role=access.internal_role)
-        tenants, error = _count(engine, **run_as)
+        if same_role(role, access.internal_role):
+            # Not asked: the agent refuses these users whatever it would see.
+            checks.append(RoleCheck(role, names, SERVICE_ROLE, problem=True))
+            continue
+        tenants, error = _count(engine, role=role, restore_role=access.internal_role)
         if error:
             check = RoleCheck(role, names, CANNOT_TAKE, error=error, problem=True)
         elif tenants == 0:
             check = RoleCheck(role, names, NO_TENANT, tenants=0, problem=True)
         elif tenants == service:
-            check = RoleCheck(role, names, EVERY_TENANT, tenants=tenants, problem=not internal)
+            check = RoleCheck(role, names, EVERY_TENANT, tenants=tenants, problem=True)
         else:
             check = RoleCheck(role, names, OK, tenants=tenants)
         checks.append(check)
-    return TenantRoleReport(enabled=True, service_tenants=service, checks=checks)
+    return TenantRoleReport(
+        enabled=True, service_tenants=service, checks=checks, internal_users=sorted(access.internal_users)
+    )
 
 
 def render(report: TenantRoleReport, internal_role: str | None = None) -> str:
@@ -119,12 +128,16 @@ def render(report: TenantRoleReport, internal_role: str | None = None) -> str:
         return f"FAIL  {report.error}"
     who = internal_role or "the connection's own"
     lines = [f"The service role ({who}) sees {report.service_tenants} tenants."]
+    if report.internal_users:
+        lines.append(f"  Run as it, seeing every tenant (TENANT_INTERNAL_USERS): {', '.join(report.internal_users)}")
     for c in report.checks:
         mark = "FAIL" if c.problem else "ok  "
         if c.outcome == CANNOT_TAKE:
             detail = f"{CANNOT_TAKE}: {c.error}"
         elif c.outcome == EVERY_TENANT:
-            detail = f"{EVERY_TENANT} ({c.tenants})" + ("; it is the service role" if not c.problem else "")
+            detail = f"{EVERY_TENANT} ({c.tenants})"
+        elif c.outcome == SERVICE_ROLE:
+            detail = f"{SERVICE_ROLE}: these users are refused; an internal analyst goes in TENANT_INTERNAL_USERS"
         elif c.outcome == NO_TENANT:
             detail = f"{NO_TENANT}: the row access policy matches nothing for it (no TENANT_ROLE_ACCESS row?)"
         else:

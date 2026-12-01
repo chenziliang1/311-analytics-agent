@@ -20,6 +20,13 @@ went missing and a deployment that never had one look the same from here, and
 if "no map" meant "everyone is internal", losing the configuration would turn
 tenant scope off without a word. With neither the switch nor a map, every
 query is refused.
+
+The connection's own role is not one a map can hand out. In a scoped
+deployment the people who see every tenant are named in their own list
+(``TENANT_INTERNAL_USERS``), and a map entry, default or role table row naming
+the service role is refused: one wrong role in a row otherwise turns a
+customer's user into an analyst over all of them, and whoever may write the
+role table would be deciding who that is.
 """
 
 import dataclasses
@@ -64,9 +71,19 @@ def parse_scope(text: str | None) -> str | None:
     return value
 
 
+def parse_logins(text: str | None) -> frozenset[str]:
+    """``"alice, bob"`` -> ``{"alice", "bob"}``; case kept, as in the role map."""
+    return frozenset(login.strip() for login in (text or "").split(",") if login.strip())
+
+
+def same_role(a: str | None, b: str | None) -> bool:
+    """Unquoted identifiers: both warehouses fold case, so SHOP_RO is shop_ro."""
+    return a is not None and b is not None and a.upper() == b.upper()
+
+
 def parse_role_map(text: str | None) -> dict[str, str]:
     """
-    ``"octocat=CITYPULSE_TENANT_DEMO, alice=CITYPULSE_RO"`` -> ``{"octocat": ..., "alice": ...}``.
+    ``"octocat=CITYPULSE_TENANT_DEMO, ada=CITYPULSE_TENANT_X"`` -> ``{"octocat": ..., "ada": ...}``.
 
     Logins keep their case as the sign-in provider reports them; roles are
     checked as identifiers.
@@ -162,6 +179,9 @@ class TenantAccess:
     user_roles: T.Mapping[str, str] = dataclasses.field(default_factory=dict)
     #: The role for a user the map does not name. None refuses their queries.
     default_role: str | None = None
+    #: Logins that run as the connection's own role in a scoped deployment.
+    #: The only way to it: the map cannot name ``internal_role``.
+    internal_users: frozenset[str] = frozenset()
     #: Per-user scope was configured, whatever the map holds right now. Set
     #: when a role table is named: a table that cannot be read yet (or is
     #: empty) leaves ``user_roles`` empty, and an empty map must not read as
@@ -177,7 +197,12 @@ class TenantAccess:
     @property
     def enabled(self) -> bool:
         """Per-user scope is configured at all."""
-        return self.configured or bool(self.user_roles) or self.default_role is not None
+        return (
+            self.configured
+            or bool(self.internal_users)
+            or bool(self.user_roles)
+            or self.default_role is not None
+        )
 
     def role_for(self, user_id: str | None) -> "RoleDecision":
         """The role ``user_id``'s queries run as, or the refusal."""
@@ -185,6 +210,9 @@ class TenantAccess:
             return RoleDecision(role=None, switch=False)
         if not self.enabled:
             return RoleDecision(role=None, switch=False, refused=NOT_CONFIGURED)
+        if user_id and user_id in self.internal_users:
+            # The connection already is the internal role: nothing to switch.
+            return RoleDecision(role=self.internal_role, switch=False)
         role = self.user_roles.get(user_id or "", self.default_role)
         if role is None:
             return RoleDecision(
@@ -192,8 +220,17 @@ class TenantAccess:
                 switch=False,
                 refused=f"no tenant access is configured for user {user_id or 'anonymous'!r}",
             )
-        # The connection already is the internal role: nothing to switch.
-        return RoleDecision(role=role, switch=role != self.internal_role)
+        if same_role(role, self.internal_role):
+            # Whatever the row was meant to say, it does not make an analyst.
+            return RoleDecision(
+                role=None,
+                switch=False,
+                refused=(
+                    f"user {user_id or 'anonymous'!r} is mapped to the service role {role}, which "
+                    "sees every tenant; internal analysts are named in TENANT_INTERNAL_USERS"
+                ),
+            )
+        return RoleDecision(role=role, switch=True)
 
 
 @dataclasses.dataclass(frozen=True)

@@ -19,7 +19,7 @@ import dataclasses
 from .paths import path_enum
 from .runtime import runtime
 from .constants import LlmProviderEnum, DEFAULT_MODEL_ID
-from .tenant_access import parse_role_map
+from .tenant_access import parse_logins, parse_role_map
 
 
 #: The placeholder ``.env.example`` uses for values the reader has to fill in.
@@ -266,6 +266,10 @@ class Config:
     #: The role for a signed-in user the map does not name. None refuses
     #: their queries once a map is set: an unknown user is not an internal one.
     tenant_default_role: str | None = dataclasses.field(default=None)
+    #: Logins that see every tenant in a scoped deployment: they run as the
+    #: connection's own role. The one way to it; neither the map, the default
+    #: nor the role table may name that role.
+    tenant_internal_users: frozenset[str] = dataclasses.field(default_factory=frozenset)
     #: Compile a plain metric question from the semantic layer instead of
     #: asking the SQL writer (semantic_layer.fast_path). Off by default; the
     #: eval with it on and off decides.
@@ -320,6 +324,7 @@ class Config:
         from .tenant_access import SCOPE_OFF, check_role_name, parse_scope
 
         self.tenant_scope = parse_scope(self.tenant_scope)
+        self.tenant_internal_users = frozenset(self.tenant_internal_users or ())
         self.tenant_role_map = {
             login: check_role_name(role, "TENANT_ROLE_MAP role")
             for login, role in (self.tenant_role_map or {}).items()
@@ -337,6 +342,7 @@ class Config:
                     ("TENANT_ROLE_MAP", self.tenant_role_map),
                     ("TENANT_DEFAULT_ROLE", self.tenant_default_role),
                     ("TENANT_ROLE_TABLE", self.tenant_role_table),
+                    ("TENANT_INTERNAL_USERS", self.tenant_internal_users),
                 )
                 if value
             ]
@@ -356,6 +362,7 @@ class Config:
             raise ValueError(
                 f"Unknown WAREHOUSE {self.warehouse!r}. Expected postgres or snowflake."
             )
+        self._check_tenant_roles_are_not_the_service_role()
         self.llm_provider = (self.llm_provider or "").strip().lower()
         if self.llm_provider not in DEFAULT_MODEL_ID:
             raise ValueError(
@@ -405,6 +412,35 @@ class Config:
             model_family(self.sql_writer_provider, self.sql_writer_model_id),
         }
 
+    def _check_tenant_roles_are_not_the_service_role(self) -> None:
+        """
+        A login mapped to the connection's own role would see every tenant, and
+        a default of it would make every unmapped user an analyst. Checked
+        here for what the environment holds; a role table row that names it
+        is refused when that user asks (TenantAccess.role_for).
+        """
+        from .tenant_access import same_role
+
+        service_role = self.snowflake_role if self.warehouse == "snowflake" else None
+        for login, role in self.tenant_role_map.items():
+            if same_role(role, service_role):
+                raise ValueError(
+                    f"TENANT_ROLE_MAP maps {login!r} to the service role {role}, which sees "
+                    "every tenant. Name internal analysts in TENANT_INTERNAL_USERS instead."
+                )
+        if same_role(self.tenant_default_role, service_role):
+            raise ValueError(
+                f"TENANT_DEFAULT_ROLE is the service role {self.tenant_default_role}: every "
+                "user the map does not name would see every tenant. If that is meant, it is "
+                "TENANT_SCOPE=off."
+            )
+        both = sorted(self.tenant_internal_users & set(self.tenant_role_map))
+        if both:
+            raise ValueError(
+                f"{', '.join(both)} is in both TENANT_INTERNAL_USERS and TENANT_ROLE_MAP: "
+                "a user sees every tenant or is scoped to a role, not both."
+            )
+
     @property
     def tenant_access(self):
         """Who runs as which warehouse role; see :mod:`agent_app.tenant_access`."""
@@ -414,6 +450,7 @@ class Config:
             internal_role=self.snowflake_role if self.warehouse == "snowflake" else None,
             user_roles=dict(self.tenant_role_map),
             default_role=self.tenant_default_role,
+            internal_users=self.tenant_internal_users,
             # A role table is scope even before it has been read: see TenantAccess.configured.
             configured=self.tenant_role_table is not None or self.tenant_scope == SCOPE_ON,
             unscoped=self.tenant_scope == SCOPE_OFF,
@@ -506,6 +543,7 @@ class Config:
             tenant_scope=get_env("TENANT_SCOPE") or None,
             tenant_role_map=parse_role_map(get_env("TENANT_ROLE_MAP")),
             tenant_default_role=get_env("TENANT_DEFAULT_ROLE") or None,
+            tenant_internal_users=parse_logins(get_env("TENANT_INTERNAL_USERS")),
             tenant_role_table=get_env("TENANT_ROLE_TABLE") or None,
             fast_path=get_env_bool("FAST_PATH"),
             switch_table=get_env("SWITCH_TABLE") or None,

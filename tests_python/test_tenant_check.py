@@ -11,7 +11,15 @@ import pytest
 
 from agent_app import cli
 from agent_app.tenant_access import RoleDirectory, TenantAccess
-from agent_app.tenant_check import CANNOT_TAKE, EVERY_TENANT, NO_TENANT, OK, check_tenant_roles, render
+from agent_app.tenant_check import (
+    CANNOT_TAKE,
+    EVERY_TENANT,
+    NO_TENANT,
+    OK,
+    SERVICE_ROLE,
+    check_tenant_roles,
+    render,
+)
 
 
 @pytest.fixture
@@ -66,17 +74,31 @@ def test_a_role_the_policy_maps_to_no_tenant_is_a_problem(fetches):
     assert report.checks[0].logins == ["(default)"]
 
 
-def test_a_role_that_sees_every_tenant_is_a_problem_unless_it_is_the_service_role(fetches):
+def test_a_role_that_sees_every_tenant_is_a_problem_and_so_is_the_service_role_in_the_map(fetches):
     fetches.seen["SHOP_ANALYST"] = 3
-    access = TenantAccess(internal_role="SHOP_RO", user_roles={"ada": "SHOP_ANALYST", "bo": "SHOP_RO"})
+    access = TenantAccess(
+        internal_role="SHOP_RO",
+        user_roles={"ada": "SHOP_ANALYST", "bo": "shop_ro"},
+        internal_users=frozenset({"dee", "cy"}),
+    )
     report = check_tenant_roles(None, access)
     assert outcomes(report) == {
         "SHOP_ANALYST": (EVERY_TENANT, 3, True),
-        "SHOP_RO": (EVERY_TENANT, 3, False),
+        "shop_ro": (SERVICE_ROLE, None, True),
     }
-    assert [c.role for c in report.problems] == ["SHOP_ANALYST"]
-    # The service role is asked as itself, with nothing switched.
-    assert fetches.calls == [(None, None), ("SHOP_ANALYST", "SHOP_RO"), (None, None)]
+    assert not report.ok and len(report.problems) == 2
+    # The service role in the map is not asked: its users are refused anyway.
+    assert fetches.calls == [(None, None), ("SHOP_ANALYST", "SHOP_RO")]
+    text = render(report, "SHOP_RO")
+    assert "is the service role: these users are refused" in text and "[bo]" in text
+    # Who does see every tenant is on the page, not in a config file somewhere.
+    assert "TENANT_INTERNAL_USERS): cy, dee" in text
+
+
+def test_internal_users_alone_are_scope_with_no_role_to_ask(fetches):
+    report = check_tenant_roles(None, TenantAccess(internal_role="SHOP_RO", internal_users=frozenset({"bo"})))
+    assert report.ok and report.enabled and report.checks == [] and report.internal_users == ["bo"]
+    assert fetches.calls == [(None, None)]
 
 
 def test_each_role_is_asked_once_however_many_logins_share_it(fetches):
