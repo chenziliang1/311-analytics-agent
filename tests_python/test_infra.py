@@ -36,7 +36,7 @@ def templates():
     app = cdk.App()
     env = cdk.Environment(account="111122223333", region="us-east-1")
     secrets = SecretsStack(app, "S", env=env)
-    mcp = McpRuntimeStack(app, "M", secrets=secrets, env=env)
+    mcp = McpRuntimeStack(app, "M", secrets=secrets, tenant_scope="off", env=env)
     agent = AgentRuntimeStack(app, "A", secrets=secrets, mcp=mcp, env=env)
     obs = ObservabilityStack(app, "O", env=env)
     return {k: Template.from_stack(s) for k, s in dict(S=secrets, M=mcp, A=agent, O=obs).items()}
@@ -103,6 +103,37 @@ def test_web_invoker_can_only_invoke_the_agent(templates):
     templates["A"].resource_count_is("AWS::IAM::AccessKey", 0)
 
 
+def test_tenant_scope_is_stated_per_deployment_and_only_where_the_warehouse_is(templates):
+    """
+    .env.defaults does not set TENANT_SCOPE, so the runtime that queries the
+    warehouse gets it from its stack, and the stack cannot be built without
+    saying which. The agent runtime never reaches the warehouse and is not told.
+    """
+    assert runtime(templates["M"])["EnvironmentVariables"]["TENANT_SCOPE"] == "off"
+    assert "TENANT_SCOPE" not in runtime(templates["A"])["EnvironmentVariables"]
+
+    app = cdk.App()
+    env = cdk.Environment(account="111122223333", region="us-east-1")
+    secrets = SecretsStack(app, "S", env=env)
+    with pytest.raises(TypeError, match="tenant_scope"):
+        McpRuntimeStack(app, "M1", secrets=secrets, env=env)
+    with pytest.raises(ValueError, match="neither 'on' nor 'off'"):
+        McpRuntimeStack(app, "M2", secrets=secrets, tenant_scope="OFF ", env=env)
+    scoped = Template.from_stack(McpRuntimeStack(app, "M3", secrets=secrets, tenant_scope="on", env=env))
+    assert runtime(scoped)["EnvironmentVariables"]["TENANT_SCOPE"] == "on"
+
+
+def test_the_deployment_and_every_workflow_that_queries_say_what_scope_is():
+    """The other places the agent runs with warehouse credentials: each has to say it too."""
+    root = Path(__file__).resolve().parents[1]
+    assert 'tenant_scope="off"' in (root / "infra" / "app.py").read_text()
+    for workflow in sorted((root / ".github" / "workflows").glob("*.yml")):
+        text = workflow.read_text()
+        if "SNOWFLAKE_PRIVATE_KEY" in text:
+            assert 'TENANT_SCOPE: "off"' in text, workflow.name
+    assert 'TENANT_SCOPE="off"' in (root / ".env.example").read_text()
+
+
 def test_quota_table_matches_env_defaults_and_expires_daily_rows():
     """
     `agent_app/quota.py` reads the table's name from .env.defaults and the
@@ -116,7 +147,7 @@ def test_quota_table_matches_env_defaults_and_expires_daily_rows():
     app = cdk.App()
     env = cdk.Environment(account="111122223333", region="us-east-1")
     secrets = SecretsStack(app, "S", env=env)
-    mcp = McpRuntimeStack(app, "M", secrets=secrets, env=env)
+    mcp = McpRuntimeStack(app, "M", secrets=secrets, tenant_scope="off", env=env)
     t = Template.from_stack(AgentRuntimeStack(app, "A", secrets=secrets, mcp=mcp, env=env))
     t.has_resource_properties("AWS::DynamoDB::Table", Match.object_like({
         "TableName": QUOTA_TABLE_NAME,

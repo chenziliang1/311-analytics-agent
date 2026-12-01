@@ -25,7 +25,9 @@ env = cdk.Environment(
 )
 
 secrets = SecretsStack(app, "CityPulseSecrets", env=env)
-mcp = McpRuntimeStack(app, "CityPulseMcpRuntime", secrets=secrets, env=env)
+# "off": the demo's users are all internal and run as the service role. A
+# deployment with customers' users says "on" and has a map (.env.defaults).
+mcp = McpRuntimeStack(app, "CityPulseMcpRuntime", secrets=secrets, tenant_scope="off", env=env)
 AgentRuntimeStack(app, "CityPulseAgentRuntime", secrets=secrets, mcp=mcp, env=env)
 ObservabilityStack(app, "CityPulseObservability", env=env)
 GithubDeployStack(

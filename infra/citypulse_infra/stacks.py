@@ -61,17 +61,28 @@ class SecretsStack(Stack):
 
 
 class McpRuntimeStack(Stack):
-    """The data tools: warehouse_query and visualize, over MCP."""
+    """
+    The data tools: warehouse_query and visualize, over MCP.
 
-    def __init__(self, scope: Construct, id: str, *, secrets: SecretsStack, **kwargs):
+    ``tenant_scope`` is TENANT_SCOPE for this deployment, "off" or "on", and
+    has no default: .env.defaults does not set it either, so a runtime that
+    reaches the warehouse without it refuses every query instead of running
+    every user as the service role. Whoever adds a deployment has to say which.
+    """
+
+    def __init__(
+        self, scope: Construct, id: str, *, secrets: SecretsStack, tenant_scope: str, **kwargs
+    ):
         super().__init__(scope, id, **kwargs)
+        if tenant_scope not in ("off", "on"):
+            raise ValueError(f"tenant_scope {tenant_scope!r} is neither 'on' nor 'off'")
         self.mcp = AgentCoreRuntime(
             self,
             "Mcp",
             runtime_name="citypulse_mcp",
             protocol="MCP",
             image=agent_image(self, "Image"),
-            environment={"AGENT_APP_ROLE": "mcp"},
+            environment={"AGENT_APP_ROLE": "mcp", "TENANT_SCOPE": tenant_scope},
             # The writer needs the model key; only this runtime sees the database.
             secrets=[secrets.db, secrets.llm],
             description="CityPulse 311 Lens data tools (warehouse_query, visualize)",

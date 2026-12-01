@@ -217,28 +217,35 @@ class TestConfig:
         assert config.tenant_internal_users == frozenset({"cy", "dee"})
 
     def test_a_map_in_the_environment_beside_the_committed_off_does_not_start(self, monkeypatch):
-        """The committed default is "off"; adding a map without turning scope on is caught, not ignored."""
+        """A deployment that says "off" and is then given a map is caught, not ignored."""
         monkeypatch.setenv("TENANT_SCOPE", "off")
         monkeypatch.setenv("TENANT_ROLE_MAP", "ada=SHOP_PLANT_NORTH")
         with pytest.raises(ValueError, match="TENANT_SCOPE is off but TENANT_ROLE_MAP"):
             Config.new_from_env_var()
 
-    def test_the_committed_defaults_say_scope_is_off(self):
+    def test_the_committed_defaults_do_not_say_what_scope_is(self):
         """
-        The deployed runtime has no map; without this line in .env.defaults it
-        would refuse every query. Parsed from the file, not the environment,
-        which a developer's .env may override.
+        .env.defaults ships in the image, so a TENANT_SCOPE line there is what
+        a deployment falls back to when its own setting is lost, and "off" as
+        a fallback is every tenant to everyone. Each deployment says it for
+        itself (infra/app.py, the workflows, .env); with nothing said and no
+        map, every query is refused. Parsed from the file, not the
+        environment, which a developer's .env sets.
         """
         from dotenv import dotenv_values
 
         from agent_app.paths import path_enum
+        from agent_app.tenant_access import NOT_CONFIGURED
 
         values = dotenv_values(path_enum.path_env_defaults)
-        assert values["TENANT_SCOPE"] == "off"
+        assert "TENANT_SCOPE" not in values
         assert not any(
             values[name]
             for name in ("TENANT_ROLE_MAP", "TENANT_DEFAULT_ROLE", "TENANT_ROLE_TABLE", "TENANT_INTERNAL_USERS")
         )
+        # What that file alone amounts to: nobody is let through.
+        access = Config(warehouse="snowflake", snowflake_role="CITYPULSE_RO").tenant_access
+        assert access.role_for("anyone").refused == NOT_CONFIGURED
 
     @pytest.mark.parametrize("role", ["SHOP_LOADER", "shop_loader", "SYSADMIN", "accountadmin"])
     def test_a_map_or_default_naming_a_cross_tenant_role_is_refused_at_startup(self, role):

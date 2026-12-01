@@ -40,6 +40,9 @@ jobs:
     env:
       ANTHROPIC_API_KEY: ${{ secrets.ANTHROPIC_API_KEY }}
       SNOWFLAKE_PRIVATE_KEY: ${{ secrets.SNOWFLAKE_PRIVATE_KEY }}
+      # Not in .env.defaults: each place the agent runs says whether users
+      # are scoped. Here it is the agent itself asking, as the service role.
+      TENANT_SCOPE: "off"
       FAST_PATH: "true"
       # Two the fast path compiles (P), three for the SQL writer (G, one of
       # them a ranked top three), two follow-up questions (M) and the case a

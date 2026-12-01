@@ -200,7 +200,7 @@ class Cli:
         every tenant, and a map that names the service role itself or another
         role the policy lets through, TENANT_CROSS_TENANT_ROLES (the way to
         every tenant is TENANT_INTERNAL_USERS). With scoping off
-        (TENANT_SCOPE=off, the deployed default) it checks nothing and exits
+        (TENANT_SCOPE=off, what infra/app.py deploys) it checks nothing and exits
         0; with nothing configured at all it fails, since every query would
         be refused. Read-only.
         """

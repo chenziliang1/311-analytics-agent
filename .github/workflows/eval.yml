@@ -49,6 +49,9 @@ jobs:
       OPENAI_API_KEY: ${{ secrets.OPENAI_API_KEY }}
       GOOGLE_API_KEY: ${{ secrets.GOOGLE_API_KEY }}
       SNOWFLAKE_PRIVATE_KEY: ${{ secrets.SNOWFLAKE_PRIVATE_KEY }}
+      # Not in .env.defaults: each place the agent runs says whether users
+      # are scoped. Here it is the agent itself asking, as the service role.
+      TENANT_SCOPE: "off"
       # Unticking "judge" gives the quick run: result matching only.
       JUDGE: ${{ inputs.judge == false && 'false' || 'true' }}
       CASES: ${{ inputs.cases }}
