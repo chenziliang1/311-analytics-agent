@@ -40,6 +40,9 @@ jobs:
     env:
       ANTHROPIC_API_KEY: ${{ secrets.ANTHROPIC_API_KEY }}
       SNOWFLAKE_PRIVATE_KEY: ${{ secrets.SNOWFLAKE_PRIVATE_KEY }}
+      # The audit writer's: the tools run in this job and log each query.
+      # Without it the eval still runs and its audit rows are lost.
+      SNOWFLAKE_AUDIT_PRIVATE_KEY: ${{ secrets.SNOWFLAKE_AUDIT_PRIVATE_KEY }}
       # Not in .env.defaults: each place the agent runs says whether users
       # are scoped. Here it is the agent itself asking, as the service role.
       TENANT_SCOPE: "off"

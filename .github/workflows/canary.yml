@@ -35,6 +35,8 @@ jobs:
     timeout-minutes: 20
     env:
       SNOWFLAKE_PRIVATE_KEY: ${{ secrets.SNOWFLAKE_PRIVATE_KEY }}
+      # The audit writer's, for --target local: the tools then log from here.
+      SNOWFLAKE_AUDIT_PRIVATE_KEY: ${{ secrets.SNOWFLAKE_AUDIT_PRIVATE_KEY }}
       ANTHROPIC_API_KEY: ${{ secrets.ANTHROPIC_API_KEY }}
       METRICS_NAMESPACE: CityPulse
       # For --target local, which runs the tools here. The deployed runtime

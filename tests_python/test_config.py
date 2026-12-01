@@ -353,15 +353,18 @@ class TestConfig:
         refused = parse_roles(committed["TENANT_CROSS_TENANT_ROLES"]) | SYSTEM_ROLES | {committed["SNOWFLAKE_ROLE"]}
         assert len(policy) >= 4 and policy <= refused, policy - refused
 
-    def test_the_audit_role_is_off_by_default_and_in_the_committed_defaults(self):
+    def test_the_audit_role_is_off_unless_set_and_the_committed_defaults_set_a_real_split(self):
         from dotenv import dotenv_values
 
         from agent_app.paths import path_enum
 
         assert Config().snowflake_audit_role is None
         committed = dotenv_values(path_enum.path_env_defaults)
-        # Turning it on is a rollout with warehouse steps, not a default.
-        assert committed["SNOWFLAKE_AUDIT_ROLE"] == "" and committed["SNOWFLAKE_AUDIT_USER"] == ""
+        # The demo's warehouse has the writer role. A role and a user of
+        # their own, or the query user holds both roles and it is one login.
+        assert committed["SNOWFLAKE_AUDIT_ROLE"] not in ("", committed["SNOWFLAKE_ROLE"])
+        assert committed["SNOWFLAKE_AUDIT_USER"] not in ("", committed["SNOWFLAKE_USER"])
+        assert committed["SNOWFLAKE_AUDIT_PRIVATE_KEY_PATH"] not in ("", committed["SNOWFLAKE_PRIVATE_KEY_PATH"])
 
     def test_the_audit_role_is_read_from_the_environment(self, monkeypatch):
         monkeypatch.setenv("SNOWFLAKE_ROLE", "SHOP_RO")
