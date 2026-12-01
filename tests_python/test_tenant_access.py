@@ -97,6 +97,40 @@ def test_a_role_table_row_cannot_hand_out_the_internal_role():
     assert "service role" in access.role_for("mallory").refused
 
 
+@pytest.mark.parametrize("role", ["SHOP_LOADER", "shop_loader", "ACCOUNTADMIN", "sysadmin", "SecurityAdmin"])
+def test_the_map_cannot_hand_out_any_role_the_policy_lets_through(role):
+    """
+    The service role is one name in the policy's list. The loader's is another,
+    listed by the deployment; the account's administrators need no listing.
+    """
+    access = TenantAccess(
+        internal_role="SHOP_RO", user_roles={"bo": role}, cross_tenant_roles=frozenset({"SHOP_LOADER"})
+    )
+    decision = access.role_for("bo")
+    assert (decision.role, decision.switch) == (None, False)
+    assert "shows every tenant" in decision.refused
+
+
+def test_a_role_table_row_or_a_default_cannot_hand_one_out_either():
+    rows = RoleDirectory(lambda: [("ada", "SHOP_PLANT_NORTH"), ("mallory", "shop_loader")])
+    access = TenantAccess(
+        internal_role="SHOP_RO", user_roles=rows, configured=True, default_role="SYSADMIN",
+        cross_tenant_roles=frozenset({"SHOP_LOADER"}),
+    )
+    assert access.role_for("ada").role == "SHOP_PLANT_NORTH"
+    assert "shows every tenant" in access.role_for("mallory").refused
+    assert "shows every tenant" in access.role_for("someone-new").refused
+
+
+def test_parse_roles_folds_case_and_checks_names():
+    from agent_app.tenant_access import parse_roles
+
+    assert parse_roles(" shop_loader, SYSADMIN ,") == {"SHOP_LOADER", "SYSADMIN"}
+    assert parse_roles(None) == frozenset()
+    with pytest.raises(ValueError):
+        parse_roles("SHOP LOADER; DROP")
+
+
 def test_with_no_internal_role_nothing_is_mistaken_for_it():
     """PostgreSQL: the connection has no role to name, so no mapped role can be it."""
     access = TenantAccess(internal_role=None, user_roles={"ada": "SHOP_PLANT_NORTH"})

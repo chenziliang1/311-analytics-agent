@@ -21,10 +21,12 @@ if "no map" meant "everyone is internal", losing the configuration would turn
 tenant scope off without a word. With neither the switch nor a map, every
 query is refused.
 
-The connection's own role is not one a map can hand out. In a scoped
+The connection's own role is not one a map can hand out, and neither is any
+other role the row access policy shows every tenant to (the loader's, the
+account's administrators: ``TENANT_CROSS_TENANT_ROLES``). In a scoped
 deployment the people who see every tenant are named in their own list
 (``TENANT_INTERNAL_USERS``), and a map entry, default or role table row naming
-the service role is refused: one wrong role in a row otherwise turns a
+one of those roles is refused: one wrong role in a row otherwise turns a
 customer's user into an analyst over all of them, and whoever may write the
 role table would be deciding who that is.
 """
@@ -79,6 +81,18 @@ def parse_logins(text: str | None) -> frozenset[str]:
 def same_role(a: str | None, b: str | None) -> bool:
     """Unquoted identifiers: both warehouses fold case, so SHOP_RO is shop_ro."""
     return a is not None and b is not None and a.upper() == b.upper()
+
+
+#: Snowflake's own administration roles. No user's query runs as one,
+#: whatever a deployment's list of cross-tenant roles says or has lost.
+SYSTEM_ROLES = frozenset({"ACCOUNTADMIN", "SECURITYADMIN", "SYSADMIN", "USERADMIN", "ORGADMIN"})
+
+
+def parse_roles(text: str | None, what: str = "role") -> frozenset[str]:
+    """``"SHOP_LOADER, sysadmin"`` -> ``{"SHOP_LOADER", "SYSADMIN"}``: upper case, as the warehouse folds them."""
+    return frozenset(
+        check_role_name(role.strip(), what).upper() for role in (text or "").split(",") if role.strip()
+    )
 
 
 def parse_role_map(text: str | None) -> dict[str, str]:
@@ -193,6 +207,14 @@ class TenantAccess:
     #: queries run as the connection's own role. Stated, never inferred from
     #: an absent map, and never set together with one.
     unscoped: bool = False
+    #: The other roles the row access policy shows every tenant to. Like
+    #: ``internal_role``, none is a role the map can hand out. SYSTEM_ROLES
+    #: are refused whether or not they are listed.
+    cross_tenant_roles: frozenset[str] = frozenset()
+
+    def cross_tenant(self, role: str | None) -> bool:
+        """``role`` sees every tenant by the policy's own list, the service role apart."""
+        return role is not None and role.upper() in SYSTEM_ROLES | {r.upper() for r in self.cross_tenant_roles}
 
     @property
     def enabled(self) -> bool:
@@ -228,6 +250,15 @@ class TenantAccess:
                 refused=(
                     f"user {user_id or 'anonymous'!r} is mapped to the service role {role}, which "
                     "sees every tenant; internal analysts are named in TENANT_INTERNAL_USERS"
+                ),
+            )
+        if self.cross_tenant(role):
+            return RoleDecision(
+                role=None,
+                switch=False,
+                refused=(
+                    f"user {user_id or 'anonymous'!r} is mapped to {role}, a role the row access "
+                    "policy shows every tenant to; no user's query runs as it"
                 ),
             )
         return RoleDecision(role=role, switch=True)

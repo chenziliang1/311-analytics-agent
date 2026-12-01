@@ -235,6 +235,9 @@ def step_secure(conn) -> None:
     # CURRENT_ROLE(), not IS_ROLE_IN_SESSION: with secondary roles on, a
     # session using the demo role still has CITYPULSE_RO "in session", and the
     # policy would hand it every tenant.
+    # The roles named here see every tenant, so the agent maps no user to one:
+    # CITYPULSE_RO is its own, the rest are TENANT_CROSS_TENANT_ROLES in
+    # .env.defaults. A role added here goes there too (a test compares them).
     body = f"""CURRENT_ROLE() IN ('CITYPULSE_RO', 'CITYPULSE_LOADER', 'SYSADMIN', 'ACCOUNTADMIN')
         OR EXISTS (
             SELECT 1 FROM {DATABASE}.CITYPULSE_AUDIT.TENANT_ROLE_ACCESS a
@@ -340,6 +343,10 @@ def step_verify(conn, seed: sqlite3.Connection) -> bool:
     rcur.execute(f"USE ROLE {DEMO_ROLE}")
     seen = run(rcur, "SELECT DISTINCT t.tenant_code FROM ANALYTICS.SERVICE_REQUESTS sr JOIN ANALYTICS.TENANTS t ON t.tenant_id = sr.tenant_id")
     check([r[0] for r in seen] == [DEMO_TENANT_CODE], f"{DEMO_ROLE} sees only {seen}")
+    # The tenant table itself: the agent counts it before it runs a user's
+    # query as a role (agent_app/tenant_check.py).
+    rows = run(rcur, "SELECT COUNT(*) FROM ANALYTICS.TENANTS")[0][0]
+    check(rows == 1, f"{DEMO_ROLE} sees {rows} row(s) of TENANTS")
     # The child tables, read directly rather than through SERVICE_REQUESTS.
     for table in TENANT_VIA_REQUEST + TENANT_VIA_WORK_ORDER:
         tenants = run(rcur, f"SELECT COUNT(DISTINCT tenant_id), COUNT_IF(tenant_id IS NULL) FROM ANALYTICS.{table}")[0]

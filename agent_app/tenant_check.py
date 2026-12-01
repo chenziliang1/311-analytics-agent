@@ -9,8 +9,15 @@ role the service user cannot take fails at the first query; a role the row
 access policy has no row for returns no rows and no error; a role as broad as
 the service role sees every tenant, silently. This asks each mapped role the
 same question -- how many tenants do you see -- and says which of those it is.
-A map that names the service role itself is a failure without asking: the
-agent refuses that user (TenantAccess.role_for).
+A map that names the service role itself, or another role the policy shows
+every tenant to, is a failure without asking: the agent refuses that user
+(TenantAccess.role_for).
+
+A sanity check, not a proof. It catches a role that sees nothing and a role
+that sees everything. A role meant for one tenant that sees five passes: the
+count says how many tenants a role sees, and nothing here knows how many it
+should. Which tenants a role is mapped to is TENANT_ROLE_ACCESS's to get
+right, and a person's to read (``check-tenant-roles`` prints each count).
 
 Twice over. ``agent-app check-tenant-roles`` asks every mapped role at once,
 by hand, and reports. :class:`RoleVerifier` is the agent asking for itself:
@@ -28,13 +35,41 @@ import typing as T
 from . import sql_utils
 from .tenant_access import NOT_CONFIGURED, TenantAccess, same_role
 
-TENANTS = "SELECT COUNT(DISTINCT tenant_id) AS n FROM service_requests"
+#: Two counts, both through the row access policy. ``tenants`` has one row
+#: per tenant, so a role mapped to a tenant that has no request yet still
+#: sees one: counting only the requests refused every new customer. The
+#: requests are counted as well because they are what a query reads: a policy
+#: that is on ``tenants`` and missing from ``service_requests`` would
+#: otherwise pass.
+TENANTS = (
+    "SELECT (SELECT COUNT(*) FROM tenants) AS tenant_rows, "
+    "(SELECT COUNT(DISTINCT tenant_id) FROM service_requests) AS in_requests"
+)
 
 CANNOT_TAKE = "cannot be taken"
 NO_TENANT = "maps to no tenant"
 EVERY_TENANT = "sees every tenant"
 SERVICE_ROLE = "is the service role"
+CROSS_TENANT_ROLE = "is a role the policy shows every tenant to"
 OK = "ok"
+
+
+@dataclasses.dataclass(frozen=True)
+class Seen:
+    #: Rows of the tenant table the role sees.
+    tenants: int
+    #: Distinct tenants among the requests it sees.
+    in_requests: int
+
+    def as_much_as(self, service: "Seen", more_than: int = 0) -> bool:
+        """
+        Everything the service role sees, in either count. One tenant with
+        requests in the whole warehouse is not "every tenant": the role
+        scoped to that tenant sees it too.
+        """
+        return (service.tenants > more_than and self.tenants >= service.tenants) or (
+            service.in_requests > 1 and self.in_requests >= service.in_requests
+        )
 
 
 @dataclasses.dataclass(frozen=True)
@@ -42,9 +77,9 @@ class RoleCheck:
     role: str
     #: The logins mapped to it; ``(default)`` for TENANT_DEFAULT_ROLE.
     logins: list[str]
-    #: One of CANNOT_TAKE, NO_TENANT, EVERY_TENANT, SERVICE_ROLE, OK.
+    #: One of CANNOT_TAKE, NO_TENANT, EVERY_TENANT, SERVICE_ROLE, CROSS_TENANT_ROLE, OK.
     outcome: str
-    #: Distinct tenants the role sees, None when it could not be asked.
+    #: Tenants the role sees (rows of the tenant table), None when it could not be asked.
     tenants: int | None = None
     #: The warehouse's message when the role could not be taken.
     error: str | None = None
@@ -59,7 +94,7 @@ class TenantRoleReport:
     #: Scope is off because the deployment says so (TENANT_SCOPE=off), as
     #: opposed to not configured, which refuses every query.
     unscoped: bool = False
-    #: Distinct tenants the service role sees, None when it could not be asked.
+    #: Tenants the service role sees, None when it could not be asked.
     service_tenants: int | None = None
     #: Why the service role's own count failed; then no role was asked.
     error: str | None = None
@@ -77,11 +112,17 @@ class TenantRoleReport:
         return self.error is None and not self.problems
 
 
-def _count(engine, **run_as) -> tuple[int | None, str | None]:
+def _count(engine, **run_as) -> tuple[Seen | None, str | None]:
+    """
+    Through :func:`~agent_app.sql_utils.fetch_rows`, the function a user's
+    query runs through: the same switch to the role, the same rolled-back
+    transaction, the same return to the internal role or discarded connection.
+    """
     result = sql_utils.fetch_rows(engine, TENANTS, 1, **run_as)
     if result.error:
         return None, result.error
-    return (int(result.rows[0][0] or 0) if result.rows else 0), None
+    row = result.rows[0] if result.rows else (0, 0)
+    return Seen(int(row[0] or 0), int(row[1] or 0)), None
 
 
 def check_tenant_roles(engine, access: TenantAccess) -> TenantRoleReport:
@@ -107,22 +148,23 @@ def check_tenant_roles(engine, access: TenantAccess) -> TenantRoleReport:
         return TenantRoleReport(enabled=True, error=f"the service role's own count failed: {error}")
     checks = []
     for role, names in logins.items():
-        if same_role(role, access.internal_role):
+        if same_role(role, access.internal_role) or access.cross_tenant(role):
             # Not asked: the agent refuses these users whatever it would see.
-            checks.append(RoleCheck(role, names, SERVICE_ROLE, problem=True))
+            outcome = SERVICE_ROLE if same_role(role, access.internal_role) else CROSS_TENANT_ROLE
+            checks.append(RoleCheck(role, names, outcome, problem=True))
             continue
-        tenants, error = _count(engine, role=role, restore_role=access.internal_role)
+        seen, error = _count(engine, role=role, restore_role=access.internal_role)
         if error:
             check = RoleCheck(role, names, CANNOT_TAKE, error=error, problem=True)
-        elif tenants == 0:
+        elif seen.tenants == 0:
             check = RoleCheck(role, names, NO_TENANT, tenants=0, problem=True)
-        elif tenants == service:
-            check = RoleCheck(role, names, EVERY_TENANT, tenants=tenants, problem=True)
+        elif seen.as_much_as(service):
+            check = RoleCheck(role, names, EVERY_TENANT, tenants=seen.tenants, problem=True)
         else:
-            check = RoleCheck(role, names, OK, tenants=tenants)
+            check = RoleCheck(role, names, OK, tenants=seen.tenants)
         checks.append(check)
     return TenantRoleReport(
-        enabled=True, service_tenants=service, checks=checks, internal_users=sorted(access.internal_users)
+        enabled=True, service_tenants=service.tenants, checks=checks, internal_users=sorted(access.internal_users)
     )
 
 
@@ -141,6 +183,9 @@ class RoleVerifier:
     service role itself sees one tenant (a scoped role seeing "all one" is
     right), and one where it sees none (nothing to compare with, and nothing
     to leak).
+
+    And one it does not look for: a role that sees more tenants than it
+    should and fewer than all. See the module docstring.
     """
 
     def __init__(
@@ -156,7 +201,7 @@ class RoleVerifier:
         self._ttl = ttl_seconds
         self._clock = clock
         self._on_error = on_error
-        self._service: tuple[float, int] | None = None
+        self._service: tuple[float, Seen] | None = None
         self._verdicts: dict[str, tuple[float, str | None]] = {}
 
     def _fresh(self, kept: tuple[float, T.Any] | None, now: float) -> bool:
@@ -180,14 +225,14 @@ class RoleVerifier:
                 return self._failed("tenant scope could not be verified in the warehouse", error)
             self._service = (now, service)
         service = self._service[1]
-        if service == 0:
+        if service.tenants == 0:
             return None
-        tenants, error = _count(self._engine, role=role, restore_role=self._internal_role)
+        seen, error = _count(self._engine, role=role, restore_role=self._internal_role)
         if error:
             return self._failed(f"the warehouse role {role} could not be used", error)
-        if tenants == 0:
+        if seen.tenants == 0:
             verdict = f"the warehouse role {role} {NO_TENANT}"
-        elif tenants == service and service > 1:
+        elif seen.as_much_as(service, more_than=1):
             verdict = f"the warehouse role {role} {EVERY_TENANT}; it may not run a user's query"
         else:
             verdict = None
@@ -214,6 +259,8 @@ def render(report: TenantRoleReport, internal_role: str | None = None) -> str:
             detail = f"{EVERY_TENANT} ({c.tenants})"
         elif c.outcome == SERVICE_ROLE:
             detail = f"{SERVICE_ROLE}: these users are refused; an internal analyst goes in TENANT_INTERNAL_USERS"
+        elif c.outcome == CROSS_TENANT_ROLE:
+            detail = f"{CROSS_TENANT_ROLE}: these users are refused; no user's query runs as it"
         elif c.outcome == NO_TENANT:
             detail = f"{NO_TENANT}: the row access policy matches nothing for it (no TENANT_ROLE_ACCESS row?)"
         else:

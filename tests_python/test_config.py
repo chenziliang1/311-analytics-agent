@@ -240,6 +240,43 @@ class TestConfig:
             for name in ("TENANT_ROLE_MAP", "TENANT_DEFAULT_ROLE", "TENANT_ROLE_TABLE", "TENANT_INTERNAL_USERS")
         )
 
+    @pytest.mark.parametrize("role", ["SHOP_LOADER", "shop_loader", "SYSADMIN", "accountadmin"])
+    def test_a_map_or_default_naming_a_cross_tenant_role_is_refused_at_startup(self, role):
+        """Every role the policy lets through, not only the connection's own; any spelling."""
+        base = dict(warehouse="snowflake", snowflake_role="SHOP_RO", tenant_cross_tenant_roles={"shop_loader"})
+        with pytest.raises(ValueError, match="TENANT_ROLE_MAP maps 'bo'.*shows every tenant"):
+            Config(**base, tenant_role_map={"ada": "SHOP_PLANT_NORTH", "bo": role})
+        with pytest.raises(ValueError, match="TENANT_DEFAULT_ROLE.*shows every tenant"):
+            Config(**base, tenant_role_map={"ada": "SHOP_PLANT_NORTH"}, tenant_default_role=role)
+        assert Config(**base, tenant_role_map={"ada": "SHOP_PLANT_NORTH"}).tenant_cross_tenant_roles == {"SHOP_LOADER"}
+
+    def test_cross_tenant_roles_are_read_from_the_environment(self, monkeypatch):
+        monkeypatch.setenv("TENANT_CROSS_TENANT_ROLES", "shop_loader, SYSADMIN")
+        assert Config.new_from_env_var().tenant_cross_tenant_roles == {"SHOP_LOADER", "SYSADMIN"}
+        monkeypatch.setenv("TENANT_CROSS_TENANT_ROLES", "SHOP LOADER")
+        with pytest.raises(ValueError, match="TENANT_CROSS_TENANT_ROLES"):
+            Config.new_from_env_var()
+
+    def test_the_committed_list_covers_every_role_the_policy_lets_through(self):
+        """
+        The row access policy's list lives in the loader and the agent's in
+        .env.defaults. A role added to the first and not the second could be
+        handed to a user by one row of the role table.
+        """
+        import re
+
+        from dotenv import dotenv_values
+
+        from agent_app.paths import path_enum
+        from agent_app.tenant_access import SYSTEM_ROLES, parse_roles
+
+        loader = (path_enum.dir_project_root / "infra" / "snowflake" / "load.py").read_text(encoding="utf-8")
+        (listed,) = re.findall(r"CURRENT_ROLE\(\) IN \(([^)]*)\)", loader)
+        policy = {role.strip().strip("'") for role in listed.split(",")}
+        committed = dotenv_values(path_enum.path_env_defaults)
+        refused = parse_roles(committed["TENANT_CROSS_TENANT_ROLES"]) | SYSTEM_ROLES | {committed["SNOWFLAKE_ROLE"]}
+        assert len(policy) >= 4 and policy <= refused, policy - refused
+
     def test_unknown_sql_writer_provider(self):
         with pytest.raises(ValueError, match="SQL_WRITER_PROVIDER"):
             Config(sql_writer_provider="llama")

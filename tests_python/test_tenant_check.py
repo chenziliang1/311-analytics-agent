@@ -13,6 +13,7 @@ from agent_app import cli
 from agent_app.tenant_access import RoleDirectory, TenantAccess
 from agent_app.tenant_check import (
     CANNOT_TAKE,
+    CROSS_TENANT_ROLE,
     EVERY_TENANT,
     NO_TENANT,
     OK,
@@ -28,6 +29,8 @@ def fetches(monkeypatch):
     """
     Answer the tenant count per role from ``seen``: a number, or an error
     message for a role that cannot be taken. ``None`` is the service role.
+    A pair is (rows of the tenant table, tenants among the requests) where
+    the two differ.
     """
     from agent_app import sql_utils
     from agent_app.sql_utils import QueryRows
@@ -40,7 +43,8 @@ def fetches(monkeypatch):
         answer = seen[role]
         if isinstance(answer, str):
             return QueryRows([], [], False, error=answer)
-        return QueryRows(["n"], [[answer]], False)
+        tenants, in_requests = answer if isinstance(answer, tuple) else (answer, answer)
+        return QueryRows(["tenant_rows", "in_requests"], [[tenants, in_requests]], False)
 
     monkeypatch.setattr(sql_utils, "fetch_rows", fake)
     return types.SimpleNamespace(seen=seen, calls=calls)
@@ -94,6 +98,57 @@ def test_a_role_that_sees_every_tenant_is_a_problem_and_so_is_the_service_role_i
     assert "is the service role: these users are refused" in text and "[bo]" in text
     # Who does see every tenant is on the page, not in a config file somewhere.
     assert "TENANT_INTERNAL_USERS): cy, dee" in text
+
+
+def test_a_role_the_policy_shows_every_tenant_to_is_a_problem_without_being_asked(fetches):
+    """The loader's role by the deployment's list, an administrator's without one."""
+    access = TenantAccess(
+        internal_role="SHOP_RO",
+        user_roles={"bo": "shop_loader", "cy": "SysAdmin"},
+        cross_tenant_roles=frozenset({"SHOP_LOADER"}),
+    )
+    report = check_tenant_roles(None, access)
+    assert outcomes(report) == {
+        "shop_loader": (CROSS_TENANT_ROLE, None, True),
+        "SysAdmin": (CROSS_TENANT_ROLE, None, True),
+    }
+    assert fetches.calls == [(None, None)]
+    assert "no user's query runs as it" in render(report, "SHOP_RO")
+
+
+def test_a_tenant_with_no_request_yet_is_still_a_tenant(fetches):
+    """One row of the tenant table and nothing among the requests: a new customer, not a typo."""
+    fetches.seen["SHOP_PLANT_NEW"] = (1, 0)
+    access = TenantAccess(internal_role="SHOP_RO", user_roles={"ada": "SHOP_PLANT_NEW"})
+    report = check_tenant_roles(None, access)
+    assert outcomes(report) == {"SHOP_PLANT_NEW": (OK, 1, False)}
+    assert RoleVerifier(None, "SHOP_RO")("SHOP_PLANT_NEW") is None
+
+
+def test_one_tenant_row_and_every_tenants_requests_is_every_tenant(fetches):
+    """The policy on the tenant table and missing from the requests: what a query reads is what counts."""
+    fetches.seen["SHOP_PLANT_NORTH"] = (1, 3)
+    access = TenantAccess(internal_role="SHOP_RO", user_roles={"ada": "SHOP_PLANT_NORTH"})
+    assert outcomes(check_tenant_roles(None, access)) == {"SHOP_PLANT_NORTH": (EVERY_TENANT, 1, True)}
+    assert "sees every tenant" in RoleVerifier(None, "SHOP_RO")("SHOP_PLANT_NORTH")
+
+
+def test_the_count_is_one_query_a_warehouse_can_run():
+    """Not scripted: the statement itself, through fetch_rows, on tables shaped like the warehouse's."""
+    import sqlalchemy as sa
+    import sqlglot
+
+    from agent_app.tenant_check import TENANTS, Seen, _count
+
+    engine = sa.create_engine("sqlite://", poolclass=sa.pool.StaticPool)
+    with engine.begin() as conn:
+        conn.exec_driver_sql("CREATE TABLE tenants (tenant_id INTEGER PRIMARY KEY)")
+        conn.exec_driver_sql("CREATE TABLE service_requests (request_id INTEGER, tenant_id INTEGER)")
+        conn.exec_driver_sql("INSERT INTO tenants VALUES (1), (2), (3)")
+        conn.exec_driver_sql("INSERT INTO service_requests VALUES (10, 1), (11, 1), (12, 2)")
+    assert _count(engine) == (Seen(tenants=3, in_requests=2), None)
+    # Sent as written, not through the guard's transpiler: the same text has to be Snowflake's too.
+    assert sqlglot.transpile(TENANTS, read="snowflake", write="snowflake") == [TENANTS]
 
 
 def test_internal_users_alone_are_scope_with_no_role_to_ask(fetches):
