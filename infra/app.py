@@ -29,7 +29,14 @@ secrets = SecretsStack(app, "CityPulseSecrets", env=env)
 # deployment with customers' users says "on" and has a map (.env.defaults).
 mcp = McpRuntimeStack(app, "CityPulseMcpRuntime", secrets=secrets, tenant_scope="off", env=env)
 AgentRuntimeStack(app, "CityPulseAgentRuntime", secrets=secrets, mcp=mcp, env=env)
-ObservabilityStack(app, "CityPulseObservability", env=env)
+# Who is mailed when an alarm trips, or "off". From the environment and not
+# written here: the repository is public. Unset fails the synth.
+ObservabilityStack(
+    app,
+    "CityPulseObservability",
+    alarm_email=os.environ.get("ALARM_EMAIL", "").strip(),
+    env=env,
+)
 GithubDeployStack(
     app,
     "CityPulseGithubDeploy",

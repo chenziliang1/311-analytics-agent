@@ -10,6 +10,7 @@ scoped to one resource.
 """
 
 import json
+import re
 import sys
 from pathlib import Path
 
@@ -38,7 +39,7 @@ def templates():
     secrets = SecretsStack(app, "S", env=env)
     mcp = McpRuntimeStack(app, "M", secrets=secrets, tenant_scope="off", env=env)
     agent = AgentRuntimeStack(app, "A", secrets=secrets, mcp=mcp, env=env)
-    obs = ObservabilityStack(app, "O", env=env)
+    obs = ObservabilityStack(app, "O", alarm_email="oncall@example.com", env=env)
     return {k: Template.from_stack(s) for k, s in dict(S=secrets, M=mcp, A=agent, O=obs).items()}
 
 
@@ -210,6 +211,37 @@ def test_dashboard_and_seven_alarms(templates):
         "MetricName": "AuditWriteFailures", "Threshold": 1, "ComparisonOperator": "GreaterThanOrEqualToThreshold",
         "Dimensions": [{"Name": "Component", "Value": "mcp"}],
     }))
+
+
+def test_alarms_are_mailed_to_a_stated_address_or_stated_as_off(templates):
+    """
+    Every alarm's only action is the topic, so with no subscription they are
+    all silent. The stack cannot be built without an address or "off", and
+    the address comes from the deploy's environment, not from this repository.
+    """
+    templates["O"].has_resource_properties("AWS::SNS::Subscription", {
+        "Protocol": "email", "Endpoint": "oncall@example.com", "TopicArn": Match.any_value(),
+    })
+    templates["O"].resource_count_is("AWS::SNS::Subscription", 1)
+
+    app = cdk.App()
+    env = cdk.Environment(account="111122223333", region="us-east-1")
+    with pytest.raises(TypeError, match="alarm_email"):
+        ObservabilityStack(app, "O1", env=env)
+    for n, wrong in enumerate(["", "OFF", "nobody", "a b@example.com", "two@example.com, more@example.com"]):
+        with pytest.raises(ValueError, match="neither an email address nor 'off'") as e:
+            ObservabilityStack(app, f"W{n}", alarm_email=wrong, env=env)
+        # The message goes to a public log.
+        assert not wrong or wrong not in str(e.value)
+    quiet = Template.from_stack(ObservabilityStack(app, "O2", alarm_email="off", env=env))
+    quiet.resource_count_is("AWS::SNS::Subscription", 0)
+    quiet.resource_count_is("AWS::CloudWatch::Alarm", 7)
+
+    root = Path(__file__).resolve().parents[1]
+    entry = (root / "infra" / "app.py").read_text()
+    assert 'alarm_email=os.environ.get("ALARM_EMAIL", "").strip()' in entry
+    assert re.search(r"[\w.+-]+@[\w-]+\.[a-z]{2,}", entry) is None
+    assert "ALARM_EMAIL: ${{ secrets.ALARM_EMAIL }}" in (root / ".github" / "workflows" / "ci.yml").read_text()
 
 
 def test_github_deploy_role_is_main_branch_only_and_can_only_hop_to_cdk_roles():

@@ -135,6 +135,10 @@ jobs:
           aws-region: us-east-1
       - name: Deploy
         working-directory: infra
+        env:
+          # Where the alarms are mailed, or "off". A secret and not a variable:
+          # this log is public. Unset fails the deploy (infra/app.py).
+          ALARM_EMAIL: ${{ secrets.ALARM_EMAIL }}
         run: npx --yes aws-cdk@2 deploy --all --require-approval never
 
   deploy-web:
