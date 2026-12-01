@@ -4,7 +4,7 @@
 The scoped warehouse's setup (infra/snowflake/scoped.py and its admin SQL),
 without a warehouse: what the files say, the statements the grant step sends
 to a recording cursor, and what the verify step concludes from scripted
-answers. That the warehouse then behaves as granted is `scoped.py verify`'s
+answers on the two users' connections. That the warehouse then behaves as granted is `scoped.py verify`'s
 to show, on Snowflake.
 """
 
@@ -28,19 +28,44 @@ def test_the_policy_lets_the_analysts_role_through_and_not_the_login_role():
     roles = policy_roles()
     assert "CITYPULSE_ANALYST" in roles and "CITYPULSE_LOGIN" not in roles
     script = (SNOWFLAKE / "scoped.py").read_text(encoding="utf-8")
-    assert 'LOGIN_ROLE = "CITYPULSE_LOGIN"' in script and 'ANALYST_ROLE = "CITYPULSE_ANALYST"' in script
+    assert "LOGIN_ROLE = load.LOGIN_ROLE" in script and 'ANALYST_ROLE = "CITYPULSE_ANALYST"' in script
+    assert 'LOGIN_ROLE = "CITYPULSE_LOGIN"' in (SNOWFLAKE / "load.py").read_text(encoding="utf-8")
 
 
-def test_the_admin_sql_gives_the_scoped_user_no_way_to_the_demo_role():
+def admin_statements() -> list[str]:
     sql = (SNOWFLAKE / "scoped.sql.template").read_text(encoding="utf-8")
-    statements = [s.strip() for s in re.sub(r"--[^\n]*", "", sql).split(";") if s.strip()]
-    granted = {m.group(1) for s in statements if (m := re.fullmatch(r"GRANT ROLE (\w+) TO USER CITYPULSE_SCOPED_SVC", s))}
-    assert granted == {"CITYPULSE_LOGIN", "CITYPULSE_ANALYST", "CITYPULSE_TENANT_DEMO"}
+    return [" ".join(s.split()) for s in re.sub(r"--[^\n]*", "", sql).split(";") if s.strip()]
+
+
+def granted_to(user: str) -> set[str]:
+    return {m.group(1) for s in admin_statements() if (m := re.fullmatch(rf"GRANT ROLE (\w+) TO USER {user}", s))}
+
+
+def test_the_admin_sql_gives_the_scoped_user_no_way_to_every_tenant():
+    statements = admin_statements()
+    # Not the analysts' role, and not the demo's CITYPULSE_RO: nothing this user can
+    # switch to sees more than one tenant.
+    assert granted_to("CITYPULSE_SCOPED_SVC") == {"CITYPULSE_LOGIN", "CITYPULSE_TENANT_DEMO"}
     assert not any("CITYPULSE_RO" in s for s in statements)
-    (user,) = [s for s in statements if s.startswith("CREATE USER")]
+    (user,) = [s for s in statements if s.startswith("CREATE USER IF NOT EXISTS CITYPULSE_SCOPED_SVC")]
     assert "DEFAULT_ROLE = CITYPULSE_LOGIN" in user and "DEFAULT_SECONDARY_ROLES = ()" in user
     # The roles are created here and nothing on a table is granted: that is the loader's.
     assert not any(re.search(r"\bON (TABLE|ALL TABLES|SCHEMA|DATABASE)\b", s) for s in statements)
+
+
+def test_the_admin_sql_gives_the_analysts_role_to_a_user_of_its_own_and_takes_it_from_the_login_user():
+    statements = admin_statements()
+    assert granted_to("CITYPULSE_ANALYST_SVC") == {"CITYPULSE_ANALYST"}
+    (user,) = [s for s in statements if s.startswith("CREATE USER IF NOT EXISTS CITYPULSE_ANALYST_SVC")]
+    assert "TYPE = SERVICE" in user and "DEFAULT_ROLE = CITYPULSE_ANALYST" in user
+    # Off, or every role the user is ever granted would count on every statement.
+    assert "DEFAULT_SECONDARY_ROLES = ()" in user and "{{ANALYST_PUBLIC_KEY}}" in user
+    # An account set up when the login user held the role: the revoke is what closes it there.
+    revoke = "REVOKE ROLE CITYPULSE_ANALYST FROM USER CITYPULSE_SCOPED_SVC"
+    assert revoke in statements
+    assert statements.index(revoke) > statements.index("GRANT ROLE CITYPULSE_ANALYST TO USER CITYPULSE_ANALYST_SVC")
+    # Two users, two keys.
+    assert sum("{{SCOPED_PUBLIC_KEY}}" in s for s in statements) == 1
 
 
 pytest.importorskip("pandas")
@@ -56,14 +81,38 @@ def scoped():
     return module
 
 
+def test_the_admin_step_renders_both_keys_and_prints_neither(scoped, tmp_path, monkeypatch, capsys):
+    monkeypatch.setattr(scoped.bootstrap, "KEY_DIR", tmp_path / "keys")
+    monkeypatch.setattr(scoped.bootstrap, "REPO", tmp_path)
+    scoped.step_admin()
+    rendered = (tmp_path / "tmp" / "snowflake_scoped.sql").read_text(encoding="utf-8")
+    assert "{{" not in rendered
+    keys = re.findall(r"RSA_PUBLIC_KEY = '([^']+)'", rendered)
+    assert len(keys) == 2 and keys[0] != keys[1]
+    for name in ("scoped", "analyst"):
+        assert (tmp_path / "keys" / f"{name}_rsa_key.p8").stat().st_mode & 0o777 == 0o600
+    out = capsys.readouterr().out
+    assert "analyst_rsa_key.p8" in out and "PRIVATE KEY" not in out and keys[0] not in out
+
+
+INSERT_HOLDERS = ("CITYPULSE_LOGIN",)
+
+
 class Cursor:
     """
     Answers the verify step's questions from ``sees`` (rows of any tenant
-    table, per role) and refuses a role that was not granted.
+    table, per role) and refuses a role that was not granted. ``holders`` are
+    the roles SHOW GRANTS reports an INSERT on the audit tables for;
+    ``writer_exists``, whether the account has the audit writer's role.
     """
 
-    def __init__(self, role, sees, granted=(), tables=("SERVICE_REQUESTS", "TENANTS")):
+    description = [("created_on",), ("privilege",), ("granted_on",), ("name",), ("granted_to",), ("grantee_name",)]
+
+    def __init__(
+        self, role, sees, granted=(), tables=("SERVICE_REQUESTS", "TENANTS"), holders=INSERT_HOLDERS, writer_exists=False
+    ):
         self.role, self.sees, self.granted, self.tables = role, sees, set(granted), tables
+        self.holders, self.writer_exists = holders, writer_exists
         self.statements, self._rows = [], []
 
     def execute(self, sql):
@@ -73,6 +122,11 @@ class Cursor:
             if role not in self.granted:
                 raise connector.errors.ProgrammingError(f"Role '{role}' does not exist or not authorized")
             self.role = role
+        elif "TO ROLE CITYPULSE_AUDIT_WRITER" in sql and not self.writer_exists:
+            raise connector.errors.ProgrammingError("Role 'CITYPULSE_AUDIT_WRITER' does not exist or not authorized.")
+        elif sql.startswith("SHOW GRANTS ON TABLE"):
+            self._rows = [("", "SELECT", "TABLE", "T", "ROLE", "CITYPULSE_LOGIN")]
+            self._rows += [("", "INSERT", "TABLE", "T", "ROLE", holder) for holder in self.holders]
         elif "CURRENT_ROLE()" in sql:
             self._rows = [(self.role,)]
         elif "column_name = 'TENANT_ID'" in sql:
@@ -97,40 +151,76 @@ class Connection:
         return self._cursor
 
 
-def test_the_grant_step_gives_the_login_role_no_more_than_the_agent_does_without_a_user(scoped):
+ANALYST_READS = [
+    "GRANT USAGE ON DATABASE CITYPULSE_311 TO ROLE CITYPULSE_ANALYST",
+    "GRANT USAGE ON SCHEMA CITYPULSE_311.ANALYTICS TO ROLE CITYPULSE_ANALYST",
+    "GRANT SELECT ON ALL TABLES IN SCHEMA CITYPULSE_311.ANALYTICS TO ROLE CITYPULSE_ANALYST",
+]
+
+
+def test_without_a_writer_role_the_login_role_writes_the_audit_tables_and_nothing_else(scoped):
     cur = Cursor("CITYPULSE_LOADER", {})
     scoped.step_grant(Connection(cur))
     login = [s for s in cur.statements if s.endswith("TO ROLE CITYPULSE_LOGIN")]
     analyst = [s for s in cur.statements if s.endswith("TO ROLE CITYPULSE_ANALYST")]
-    assert len(login) + len(analyst) == len(cur.statements)
+    # The one statement besides: the writer role was tried, and the account has none.
+    assert len(login) + len(analyst) + 1 == len(cur.statements)
     # The analysts' role reads the data and nothing in the audit schema.
-    assert analyst == [
-        "GRANT USAGE ON DATABASE CITYPULSE_311 TO ROLE CITYPULSE_ANALYST",
-        "GRANT USAGE ON SCHEMA CITYPULSE_311.ANALYTICS TO ROLE CITYPULSE_ANALYST",
-        "GRANT SELECT ON ALL TABLES IN SCHEMA CITYPULSE_311.ANALYTICS TO ROLE CITYPULSE_ANALYST",
-    ]
+    assert analyst == ANALYST_READS
     writes = [s for s in login if re.search(r"INSERT|UPDATE|DELETE|ALL PRIVILEGES|OWNERSHIP", s)]
     assert writes == [
-        "GRANT SELECT, INSERT ON TABLE CITYPULSE_311.CITYPULSE_AUDIT.QUERY_LOG TO ROLE CITYPULSE_LOGIN",
-        "GRANT SELECT, INSERT ON TABLE CITYPULSE_311.CITYPULSE_AUDIT.FEEDBACK TO ROLE CITYPULSE_LOGIN",
+        "GRANT INSERT ON TABLE CITYPULSE_311.CITYPULSE_AUDIT.QUERY_LOG TO ROLE CITYPULSE_LOGIN",
+        "GRANT INSERT ON TABLE CITYPULSE_311.CITYPULSE_AUDIT.FEEDBACK TO ROLE CITYPULSE_LOGIN",
     ]
     # What makes the login role see nothing is the policy, and this step leaves it alone.
     assert not any("POLICY" in s or "TENANT_ROLE_ACCESS" in s for s in cur.statements)
 
 
+def test_with_a_writer_role_the_login_role_is_granted_no_write_at_all(scoped):
+    """CITYPULSE_RO's rule (load.py, step secure): a role users' queries are opened as writes nothing it need not."""
+    cur = Cursor("CITYPULSE_LOADER", {}, writer_exists=True)
+    scoped.step_grant(Connection(cur))
+    login = [s for s in cur.statements if s.endswith("TO ROLE CITYPULSE_LOGIN")]
+    assert not [s for s in login if re.search(r"INSERT|UPDATE|DELETE|ALL PRIVILEGES|OWNERSHIP", s)]
+    # It still reads them: `agent-app feedback`.
+    assert "GRANT SELECT ON TABLE CITYPULSE_311.CITYPULSE_AUDIT.QUERY_LOG TO ROLE CITYPULSE_LOGIN" in login
+    writer = [s for s in cur.statements if s.endswith("TO ROLE CITYPULSE_AUDIT_WRITER")]
+    assert len([s for s in writer if s.startswith("GRANT INSERT ON TABLE")]) == 2
+    # And nothing is taken away here: that is `load.py --step audit-revoke`, in its order.
+    assert not any(s.startswith("REVOKE") for s in cur.statements)
+    assert [s for s in cur.statements if s.endswith("TO ROLE CITYPULSE_ANALYST")] == ANALYST_READS
+
+
 SEES = {"CITYPULSE_LOADER": 120, "CITYPULSE_LOGIN": 0, "CITYPULSE_ANALYST": 120, "CITYPULSE_TENANT_DEMO": 1}
-GRANTED = ("CITYPULSE_LOGIN", "CITYPULSE_ANALYST", "CITYPULSE_TENANT_DEMO")
+GRANTED = ("CITYPULSE_LOGIN", "CITYPULSE_TENANT_DEMO")
 
 
-def verify(scoped, sees=SEES, granted=GRANTED, role="CITYPULSE_LOGIN", capsys=None):
-    loader = Cursor("CITYPULSE_LOADER", SEES)
-    return scoped.step_verify(Connection(loader), Connection(Cursor(role, sees, granted)))
+def verify(scoped, sees=SEES, granted=GRANTED, role="CITYPULSE_LOGIN", analyst_granted=(), analyst_role="CITYPULSE_ANALYST",
+           holders=INSERT_HOLDERS):
+    loader = Cursor("CITYPULSE_LOADER", SEES, holders=holders)
+    login = Cursor(role, sees, granted)
+    analyst = Cursor(analyst_role, sees, analyst_granted)
+    return scoped.step_verify(Connection(loader), Connection(login), Connection(analyst))
 
 
-def test_verify_passes_a_login_role_that_sees_nothing(scoped, capsys):
+def test_verify_passes_two_users_that_cannot_reach_each_others_rows(scoped, capsys):
     assert verify(scoped) is True
     out = capsys.readouterr().out
-    assert "FAIL" not in out and "CITYPULSE_SCOPED_SVC cannot take CITYPULSE_RO" in out
+    assert "FAIL" not in out
+    for said in (
+        "CITYPULSE_SCOPED_SVC cannot take CITYPULSE_ANALYST",
+        "CITYPULSE_SCOPED_SVC cannot take CITYPULSE_RO",
+        "CITYPULSE_ANALYST_SVC connects as CITYPULSE_ANALYST",
+        "CITYPULSE_ANALYST sees 120 of 120 tenants",
+        "CITYPULSE_ANALYST_SVC cannot take CITYPULSE_RO",
+        "CITYPULSE_LOGIN writes the audit tables (the account has no CITYPULSE_AUDIT_WRITER role)",
+    ):
+        assert said in out, said
+
+
+def test_verify_passes_a_writer_role_that_alone_writes_the_audit_tables(scoped, capsys):
+    assert verify(scoped, holders=("CITYPULSE_AUDIT_WRITER",)) is True
+    assert "CITYPULSE_AUDIT_WRITER writes the audit tables and CITYPULSE_LOGIN holds no INSERT" in capsys.readouterr().out
 
 
 @pytest.mark.parametrize(
@@ -139,8 +229,17 @@ def test_verify_passes_a_login_role_that_sees_nothing(scoped, capsys):
         (dict(sees={**SEES, "CITYPULSE_LOGIN": 120}), "CITYPULSE_LOGIN sees rows it should not"),
         (dict(sees={**SEES, "CITYPULSE_ANALYST": 1}), "CITYPULSE_ANALYST sees 1 of 120"),
         (dict(sees={**SEES, "CITYPULSE_TENANT_DEMO": 120}), "CITYPULSE_TENANT_DEMO sees 120 row"),
-        (dict(granted=GRANTED + ("CITYPULSE_RO",), sees={**SEES, "CITYPULSE_RO": 120}), "was able to take CITYPULSE_RO"),
-        (dict(role="CITYPULSE_ANALYST"), "connects as CITYPULSE_ANALYST"),
+        (dict(granted=GRANTED + ("CITYPULSE_RO",), sees={**SEES, "CITYPULSE_RO": 120}),
+         "CITYPULSE_SCOPED_SVC was able to take CITYPULSE_RO"),
+        (dict(role="CITYPULSE_TENANT_DEMO"), "connects as CITYPULSE_TENANT_DEMO"),
+        # The account as it was before the analysts had a user: the login user still holds the role.
+        (dict(granted=GRANTED + ("CITYPULSE_ANALYST",)), "CITYPULSE_SCOPED_SVC was able to take CITYPULSE_ANALYST: REVOKE ROLE"),
+        (dict(analyst_role="CITYPULSE_LOGIN"), "CITYPULSE_ANALYST_SVC connects as CITYPULSE_LOGIN"),
+        (dict(analyst_granted=("CITYPULSE_RO",), sees={**SEES, "CITYPULSE_RO": 120}),
+         "CITYPULSE_ANALYST_SVC was able to take CITYPULSE_RO"),
+        (dict(holders=("CITYPULSE_AUDIT_WRITER", "CITYPULSE_LOGIN")), "CITYPULSE_LOGIN still holds INSERT"),
+        (dict(holders=("CITYPULSE_LOGIN", "CITYPULSE_ANALYST")), "CITYPULSE_ANALYST holds INSERT on the audit tables"),
+        (dict(holders=()), "nobody the agent connects as may write the audit tables"),
     ],
 )
 def test_verify_fails_on_each_way_the_setup_can_be_wrong(scoped, capsys, change, said):

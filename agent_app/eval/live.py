@@ -66,6 +66,12 @@ def tool_activity(messages: list[dict]) -> tuple[list[tuple[str, dict]], list[di
     return calls, outputs
 
 
+#: The login every graded question is asked as: what tells graded queries
+#: from real ones in the audit log, and what a scoped deployment has to name
+#: in TENANT_INTERNAL_USERS (``tenant_check.asker_refusal``).
+EVAL_USER = "golden-set-eval"
+
+
 def app_chat():  # pragma: no cover - drives the real agent
     """A ``Chat`` that posts to ``/api/chat`` in process, as the browser does."""
     import sys
@@ -95,7 +101,7 @@ def app_chat():  # pragma: no cover - drives the real agent
         response = client.post(
             "/api/chat",
             json={"id": "eval", "messages": messages},
-            headers={"x-lens-user": "golden-set-eval"},
+            headers={"x-lens-user": EVAL_USER},
         )
         seconds = time.monotonic() - started
         # The endpoint resets the agent's history to the request's, so what is
@@ -131,7 +137,7 @@ def db_reference():  # pragma: no cover - needs the database
         # As the role that sees every tenant: where the connection logs in
         # as a role that sees none, a reference read as it would be empty.
         result = fetch_rows(
-            one.engine,
+            one.internal_engine,
             transpile_sql(sql, one.sql_dialect),
             max_rows=500,
             timeout_seconds=120,

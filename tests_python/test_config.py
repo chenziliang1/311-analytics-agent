@@ -392,6 +392,58 @@ class TestConfig:
         with pytest.raises(ValueError, match="SNOWFLAKE_AUDIT_ROLE is not"):
             Config(snowflake_role="SHOP_RO", snowflake_audit_user="SHOP_AUDIT_SVC")
 
+    ANALYSTS = dict(
+        warehouse="snowflake", snowflake_role="SHOP_LOGIN", snowflake_user="SHOP_SCOPED_SVC",
+        tenant_internal_role="SHOP_ANALYST",
+    )
+
+    def test_an_analysts_user_gives_the_internal_role_a_connection_of_its_own(self):
+        config = Config(**self.ANALYSTS, snowflake_analyst_user="SHOP_ANALYST_SVC", snowflake_analyst_private_key_path="k.p8")
+        access = config.tenant_access
+        # Nothing switches to the role on the login connection, whose user does not hold it.
+        assert access.internal_connection and access.internal_run_as == {}
+        assert (access.internal_role, access.login_role) == ("SHOP_ANALYST", "SHOP_LOGIN")
+        # Without one, the login connection switches, as before.
+        plain = Config(**self.ANALYSTS).tenant_access
+        assert not plain.internal_connection
+        assert plain.internal_run_as == dict(role="SHOP_ANALYST", restore_role="SHOP_LOGIN")
+
+    def test_the_analysts_user_is_off_by_default_and_read_from_the_environment(self, monkeypatch):
+        from dotenv import dotenv_values
+
+        from agent_app.paths import path_enum
+
+        assert Config().snowflake_analyst_user is None
+        assert dotenv_values(path_enum.path_env_defaults)["SNOWFLAKE_ANALYST_USER"] == ""
+        monkeypatch.setenv("WAREHOUSE", "snowflake")
+        monkeypatch.setenv("SNOWFLAKE_ROLE", "SHOP_LOGIN")
+        monkeypatch.setenv("SNOWFLAKE_USER", "SHOP_SCOPED_SVC")
+        monkeypatch.setenv("TENANT_INTERNAL_ROLE", "SHOP_ANALYST")
+        monkeypatch.setenv("SNOWFLAKE_ANALYST_USER", "SHOP_ANALYST_SVC")
+        monkeypatch.setenv("SNOWFLAKE_ANALYST_PRIVATE_KEY_PATH", "~/keys/analyst.p8")
+        config = Config.new_from_env_var()
+        assert config.snowflake_analyst_user == "SHOP_ANALYST_SVC"
+        assert config.snowflake_analyst_private_key_path == "~/keys/analyst.p8"
+        assert config.tenant_access.internal_connection
+
+    def test_an_analysts_user_needs_the_role_its_key_and_to_be_someone_else(self):
+        with pytest.raises(ValueError, match="go together"):
+            Config(**self.ANALYSTS, snowflake_analyst_user="SHOP_ANALYST_SVC")
+        with pytest.raises(ValueError, match="go together"):
+            Config(**self.ANALYSTS, snowflake_analyst_private_key="-----BEGIN PRIVATE KEY-----")
+        with pytest.raises(ValueError, match="TENANT_INTERNAL_ROLE is not"):
+            Config(warehouse="snowflake", snowflake_role="SHOP_RO", snowflake_analyst_user="SHOP_ANALYST_SVC",
+                   snowflake_analyst_private_key_path="k.p8")
+        # The login user under a second name still holds the role: nothing was separated.
+        with pytest.raises(ValueError, match="separates nothing"):
+            Config(**self.ANALYSTS, snowflake_analyst_user="shop_scoped_svc", snowflake_analyst_private_key_path="k.p8")
+        with pytest.raises(ValueError, match="SNOWFLAKE_AUDIT_USER too"):
+            Config(
+                **self.ANALYSTS, snowflake_audit_role="SHOP_AUDIT_WRITER", snowflake_audit_user="SHOP_AUDIT_SVC",
+                snowflake_audit_private_key_path="a.p8",
+                snowflake_analyst_user="SHOP_AUDIT_SVC", snowflake_analyst_private_key_path="k.p8",
+            )
+
     def test_unknown_sql_writer_provider(self):
         with pytest.raises(ValueError, match="SQL_WRITER_PROVIDER"):
             Config(sql_writer_provider="llama")

@@ -1,7 +1,9 @@
 -- A login role that sees no tenant, for a warehouse that serves customers.
 -- Run once in a Snowsight worksheet as ACCOUNTADMIN, after the account's own
 -- bootstrap. Rendered by infra/snowflake/scoped.py, which fills in the public
--- key; the grants on the tables are the loader's (`scoped.py grant`).
+-- keys; the grants on the tables are the loader's (`scoped.py grant`). Safe to
+-- run again: an account set up before the analysts had a user of their own
+-- gets that user, and the login user loses the role.
 --
 -- The demo's agent connects as CITYPULSE_RO, which the row access policy
 -- shows every tenant to: a deployment that loses its tenant configuration,
@@ -15,9 +17,10 @@ USE ROLE ACCOUNTADMIN;
 --                    row access policy and mapped to no tenant: it reads the
 --                    table definitions, the role and switch tables, writes
 --                    the audit log, and sees no tenant's rows.
--- CITYPULSE_ANALYST  Every tenant, by the policy's own list. Switched to for
---                    one query at a time, for the logins in
---                    TENANT_INTERNAL_USERS (TENANT_INTERNAL_ROLE).
+-- CITYPULSE_ANALYST  Every tenant, by the policy's own list
+--                    (TENANT_INTERNAL_ROLE). What the queries of the logins
+--                    in TENANT_INTERNAL_USERS run as, on the connection of a
+--                    user of its own, below.
 CREATE ROLE IF NOT EXISTS CITYPULSE_LOGIN;
 CREATE ROLE IF NOT EXISTS CITYPULSE_ANALYST;
 GRANT ROLE CITYPULSE_LOGIN TO ROLE SYSADMIN;
@@ -37,12 +40,29 @@ CREATE USER IF NOT EXISTS CITYPULSE_SCOPED_SVC
   DEFAULT_SECONDARY_ROLES = ()
   RSA_PUBLIC_KEY = '{{SCOPED_PUBLIC_KEY}}';
 GRANT ROLE CITYPULSE_LOGIN TO USER CITYPULSE_SCOPED_SVC;
-GRANT ROLE CITYPULSE_ANALYST TO USER CITYPULSE_SCOPED_SVC;
 -- One line per tenant role the agent may run a customer's query as.
 GRANT ROLE CITYPULSE_TENANT_DEMO TO USER CITYPULSE_SCOPED_SVC;
 
--- What to read in the output: DEFAULT_ROLE is CITYPULSE_LOGIN,
--- DEFAULT_SECONDARY_ROLES is [], and the user holds CITYPULSE_LOGIN,
--- CITYPULSE_ANALYST and the tenant roles, not CITYPULSE_RO.
+-- The analysts' role has a user of its own (SNOWFLAKE_ANALYST_USER), and the
+-- login user does not hold it: a session of CITYPULSE_SCOPED_SVC has no
+-- USE ROLE that reaches every tenant, whatever the agent's code or its
+-- configuration gets wrong. The agent keeps a second connection for it.
+CREATE USER IF NOT EXISTS CITYPULSE_ANALYST_SVC
+  TYPE = SERVICE
+  DEFAULT_ROLE = CITYPULSE_ANALYST
+  DEFAULT_WAREHOUSE = CITYPULSE_WH
+  DEFAULT_SECONDARY_ROLES = ()
+  RSA_PUBLIC_KEY = '{{ANALYST_PUBLIC_KEY}}';
+GRANT ROLE CITYPULSE_ANALYST TO USER CITYPULSE_ANALYST_SVC;
+-- For an account where the login user was given the role (this file, before
+-- the analysts' user existed). Nothing happens where it never was.
+REVOKE ROLE CITYPULSE_ANALYST FROM USER CITYPULSE_SCOPED_SVC;
+
+-- What to read in the output: each DEFAULT_SECONDARY_ROLES is [];
+-- CITYPULSE_SCOPED_SVC holds CITYPULSE_LOGIN and the tenant roles, not
+-- CITYPULSE_ANALYST and not CITYPULSE_RO; CITYPULSE_ANALYST_SVC holds
+-- CITYPULSE_ANALYST and nothing else.
 DESC USER CITYPULSE_SCOPED_SVC;
 SHOW GRANTS TO USER CITYPULSE_SCOPED_SVC;
+DESC USER CITYPULSE_ANALYST_SVC;
+SHOW GRANTS TO USER CITYPULSE_ANALYST_SVC;

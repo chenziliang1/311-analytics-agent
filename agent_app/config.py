@@ -288,6 +288,14 @@ class Config:
     #: wrong or missing: the warehouse holds the line, not this process. None:
     #: the connection's own role is the analysts' (the demo).
     tenant_internal_role: str | None = dataclasses.field(default=None)
+    #: The service user that holds tenant_internal_role, where snowflake_user
+    #: does not: internal analysts' queries then run on a connection of their
+    #: own, and the login connection has no way to the role at all. None: the
+    #: one user holds both roles and switches to it for a query.
+    snowflake_analyst_user: str | None = dataclasses.field(default=None)
+    #: The analysts' user's key, as snowflake_private_key and its path are.
+    snowflake_analyst_private_key: str | None = dataclasses.field(default=None)
+    snowflake_analyst_private_key_path: str | None = dataclasses.field(default=None)
     #: The roles the row access policy shows every tenant to, the service role
     #: apart (the loader's, the administrators'). No map entry, default or
     #: role table row may name one. Snowflake's own administration roles are
@@ -394,6 +402,7 @@ class Config:
             )
         self._check_audit_role()
         self._check_connection_role()
+        self._check_analyst_user()
         self._check_no_tenant_role_sees_every_tenant()
         self.llm_provider = (self.llm_provider or "").strip().lower()
         if self.llm_provider not in DEFAULT_MODEL_ID:
@@ -506,6 +515,38 @@ class Config:
                 "switched to for an internal analyst's query."
             )
 
+    def _check_analyst_user(self) -> None:
+        """
+        A second user that separates nothing must not start: one with no
+        role of its own to connect as, one with no key, or the login user
+        (or the audit writer's) under a second name.
+        """
+        user = self.snowflake_analyst_user
+        has_key = bool(self.snowflake_analyst_private_key or self.snowflake_analyst_private_key_path)
+        if not user and not has_key:
+            return
+        if self.tenant_internal_role is None:
+            raise ValueError(
+                "SNOWFLAKE_ANALYST_USER or its key is set but TENANT_INTERNAL_ROLE is not. "
+                "Name the role that user connects as, or clear both."
+            )
+        if not user or not has_key:
+            raise ValueError(
+                "SNOWFLAKE_ANALYST_USER and its key go together: the analysts' user needs "
+                "SNOWFLAKE_ANALYST_PRIVATE_KEY or SNOWFLAKE_ANALYST_PRIVATE_KEY_PATH, and a "
+                "second key means nothing without a second user."
+            )
+        for name, other in (
+            ("SNOWFLAKE_USER", self.snowflake_user),
+            ("SNOWFLAKE_AUDIT_USER", self.snowflake_audit_user),
+        ):
+            if user.upper() == (other or "").upper():
+                raise ValueError(
+                    f"SNOWFLAKE_ANALYST_USER is {user}, which is {name} too. That separates "
+                    "nothing: name a user that holds TENANT_INTERNAL_ROLE and no other role "
+                    "of the agent's, or leave it empty."
+                )
+
     def _check_no_tenant_role_sees_every_tenant(self) -> None:
         """
         A login mapped to the internal analysts' role (the connection's own,
@@ -558,6 +599,7 @@ class Config:
         return TenantAccess(
             internal_role=self.tenant_internal_role or connection_role,
             login_role=connection_role if self.tenant_internal_role else None,
+            internal_connection=bool(self.snowflake_analyst_user),
             user_roles=dict(self.tenant_role_map),
             default_role=self.tenant_default_role,
             internal_users=self.tenant_internal_users,
@@ -660,6 +702,9 @@ class Config:
             tenant_default_role=get_env("TENANT_DEFAULT_ROLE") or None,
             tenant_internal_users=parse_logins(get_env("TENANT_INTERNAL_USERS")),
             tenant_internal_role=get_env("TENANT_INTERNAL_ROLE") or None,
+            snowflake_analyst_user=get_env("SNOWFLAKE_ANALYST_USER") or None,
+            snowflake_analyst_private_key=get_env("SNOWFLAKE_ANALYST_PRIVATE_KEY") or None,
+            snowflake_analyst_private_key_path=get_env("SNOWFLAKE_ANALYST_PRIVATE_KEY_PATH") or None,
             tenant_cross_tenant_roles=parse_roles(get_env("TENANT_CROSS_TENANT_ROLES"), "TENANT_CROSS_TENANT_ROLES role"),
             tenant_role_table=get_env("TENANT_ROLE_TABLE") or None,
             fast_path=get_env_bool("FAST_PATH"),

@@ -225,6 +225,10 @@ class TenantAccess:
     #: tenant to. An internal analyst's query then switches role like anyone
     #: else's, and a query nothing switched a role for sees no rows.
     login_role: str | None = None
+    #: ``internal_role`` has a connection of its own, as a user of its own
+    #: (SNOWFLAKE_ANALYST_USER): the login connection's user does not hold the
+    #: role, so nothing that goes wrong on that connection can reach it.
+    internal_connection: bool = False
 
     @property
     def connection_role(self) -> str | None:
@@ -236,9 +240,11 @@ class TenantAccess:
         """
         ``fetch_rows`` keyword arguments for a read that has no user and needs
         every tenant (a reference value, the count a role is compared with):
-        nothing where the connection already is the internal role.
+        nothing where the connection already is the internal role, which the
+        analysts' own connection is too (``internal_connection``; the read
+        then goes through that engine, not the login one).
         """
-        if self.login_role is None:
+        if self.login_role is None or self.internal_connection:
             return {}
         return dict(role=self.internal_role, restore_role=self.login_role)
 

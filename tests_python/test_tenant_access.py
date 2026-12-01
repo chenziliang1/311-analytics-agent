@@ -83,6 +83,18 @@ def test_with_a_login_role_an_internal_user_switches_to_the_analysts_role():
     assert access.role_for("ada").refused and access.role_for(None).refused
 
 
+def test_with_a_connection_of_their_own_the_analysts_role_is_never_switched_to_for_a_reference():
+    """Who is an analyst is decided as before; where their query runs is the tools server's."""
+    access = TenantAccess(
+        internal_role="SHOP_ANALYST", login_role="SHOP_LOGIN", internal_connection=True,
+        internal_users=frozenset({"bo"}),
+    )
+    assert access.internal_run_as == {} and access.connection_role == "SHOP_LOGIN"
+    decision = access.role_for("bo")
+    assert (decision.role, decision.switch, decision.internal, decision.refused) == ("SHOP_ANALYST", True, True, None)
+    assert access.role_for("ada").refused and access.role_for(None).refused
+
+
 def test_with_a_login_role_the_map_cannot_hand_out_the_analysts_role():
     access = TenantAccess(
         internal_role="SHOP_ANALYST", login_role="SHOP_LOGIN",

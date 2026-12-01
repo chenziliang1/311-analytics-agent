@@ -50,6 +50,10 @@ class WarehouseDeps:
     tenant_access: TenantAccess = dataclasses.field(
         default_factory=lambda: TenantAccess(internal_role=None)
     )
+    #: The analysts' own connection, where the internal role has a user of its
+    #: own (``TenantAccess.internal_connection``): an internal analyst's query
+    #: runs on it, and the count every role is compared with is taken on it.
+    internal_engine: sa.Engine | None = None
     #: Why a mapped role may not run a user's query, or None: asked before the
     #: first query runs as it (tenant_check.RoleVerifier). The map checks the
     #: role's name; this is where the warehouse is asked what the role sees.
@@ -162,7 +166,7 @@ def _run_compiled(
     )
     if guarded.blocked:
         return None
-    result = fetch_rows(deps.engine, guarded.sql, deps.max_rows, deps.timeout_seconds, **run_as)
+    result = read(deps, guarded.sql, deps.max_rows, run_as)
     if result.error or result.timed_out:
         return None
     notes = list(plan.warnings) + list(guarded.warnings)
@@ -202,8 +206,9 @@ def switch_table_source(engine: sa.Engine, table: str) -> T.Callable[[], list[tu
 
 def run_as_for(deps: WarehouseDeps, user_id: str | None) -> tuple[dict, str | None]:
     """
-    How ``user_id``'s reads run: ``fetch_rows`` keyword arguments, or why they
-    may not run at all.
+    How ``user_id``'s reads run: ``fetch_rows`` keyword arguments (and, for an
+    internal analyst with a connection of their own, the ``engine`` to run
+    them on: see :func:`read`), or why they may not run at all.
 
     Decided before any SQL is written, by the tenant access configuration,
     whether the warehouse can switch roles at all, and what the warehouse
@@ -218,6 +223,12 @@ def run_as_for(deps: WarehouseDeps, user_id: str | None) -> tuple[dict, str | No
         return {}, deps.verify_unscoped()
     if not decision.switch:
         return {}, None
+    if decision.internal and deps.tenant_access.internal_connection:
+        if deps.internal_engine is None:
+            return {}, "the internal analysts' connection is not set up in this deployment"
+        # The role is named although that connection logs in as it: the audit
+        # records it, and a session left on another role could not answer.
+        return dict(engine=deps.internal_engine, role=decision.role, restore_role=decision.role), None
     run_as = dict(role=decision.role, restore_role=deps.tenant_access.connection_role)
     try:
         role_statements(deps.engine.dialect.name, **run_as)
@@ -230,6 +241,19 @@ def run_as_for(deps: WarehouseDeps, user_id: str | None) -> tuple[dict, str | No
     if refused:
         return {}, refused
     return run_as, None
+
+
+def read(deps: WarehouseDeps, sql: str, max_rows: int, run_as: dict, params: dict | None = None):
+    """
+    ``fetch_rows`` as :func:`run_as_for` said to run it: on the connection it
+    named (the analysts' own, for an internal analyst who has one), or on the
+    query engine.
+    """
+    how = dict(run_as)
+    engine = how.pop("engine", None) or deps.engine
+    if params is not None:
+        how["params"] = params
+    return fetch_rows(engine, sql, max_rows, deps.timeout_seconds, **how)
 
 
 #: How much of a rejection or error each audited attempt keeps: enough to
@@ -428,12 +452,12 @@ def answer(
                 semantic_layer_version=version,
             ))
 
-        result = fetch_rows(deps.engine, guarded.sql, deps.max_rows, deps.timeout_seconds, **run_as)
+        result = read(deps, guarded.sql, deps.max_rows, run_as)
         if result.transient:
             # The connection dropped, not the query: the same SQL, once more.
             # No writer call -- there is nothing for it to fix.
             attempts.append(_attempt("transient", result.error))
-            result = fetch_rows(deps.engine, guarded.sql, deps.max_rows, deps.timeout_seconds, **run_as)
+            result = read(deps, guarded.sql, deps.max_rows, run_as)
         if result.timed_out:
             return finish(WarehouseQueryOutput(
                 status="timeout",
