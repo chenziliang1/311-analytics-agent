@@ -91,3 +91,23 @@ def test_draft_is_a_golden_case_marked_for_review():
     assert case["match"] == {"labels": ["TODO"], "values": ["TODO"]}
     # Nothing ran: the reference is left for the reviewer to write.
     assert "TODO" in yaml.safe_load(draft_golden_case(fb, []))[0]["reference_sql"]
+
+
+def test_a_failed_warehouse_vote_is_counted_and_still_raised():
+    # No FEEDBACK table: what a role without the INSERT looks like from here.
+    engine = sa.create_engine("sqlite://", poolclass=sa.pool.StaticPool)
+    errors = []
+    with pytest.raises(sa.exc.OperationalError):
+        warehouse_feedback_log(lambda: engine, on_error=errors.append)(Feedback.new("up"))
+    assert len(errors) == 1
+
+
+def test_an_audit_engine_that_cannot_be_built_fails_the_vote_not_the_sink():
+    def no_key():
+        raise FileNotFoundError("audit_rsa_key.p8")
+
+    errors = []
+    write = warehouse_feedback_log(no_key, on_error=errors.append)
+    with pytest.raises(FileNotFoundError):
+        write(Feedback.new("up"))
+    assert [type(e) for e in errors] == [FileNotFoundError]

@@ -94,7 +94,7 @@ def _build_default_deps() -> WarehouseDeps:  # pragma: no cover - needs a databa
     from ..metrics import query_metrics_sink
     from ..paths import path_enum
     from ..semantic_layer.api import load_registry
-    from .audit import fan_out, jsonl_audit_log, stderr_audit_log, warehouse_audit_log
+    from .audit import count_write_failures, fan_out, jsonl_audit_log, stderr_audit_log, warehouse_audit_log
     from .sql_writer import model_writer, writer_system_prompt
 
     allowed = {
@@ -162,7 +162,13 @@ def _build_default_deps() -> WarehouseDeps:  # pragma: no cover - needs a databa
             query_metrics_sink(metrics),
             # QUERY_LOG lives in Snowflake; PostgreSQL has no
             # writable audit schema here, so the log files cover it there.
-            *([warehouse_audit_log(one.engine)] if one.config.warehouse == "snowflake" else []),
+            # Its own engine: the audit role's connection when one is set,
+            # built at the first insert so that failing to is a counted
+            # failure of the insert and not of every query.
+            *(
+                [warehouse_audit_log(lambda: one.audit_engine, on_error=count_write_failures(metrics))]
+                if one.config.warehouse == "snowflake" else []
+            ),
         ),
     )
 
@@ -197,11 +203,14 @@ def default_feedback_sink() -> FeedbackSink:  # pragma: no cover - needs a datab
     """The jsonl file always; the FEEDBACK table when the warehouse is Snowflake."""
     from ..api import one
     from ..paths import path_enum
+    from .audit import count_write_failures
     from .feedback import fan_out_feedback, jsonl_feedback_log, warehouse_feedback_log
 
     sinks = [jsonl_feedback_log(path_enum.path_feedback_jsonl)]
     if one.config.warehouse == "snowflake":
-        sinks.append(warehouse_feedback_log(one.engine))
+        sinks.append(
+            warehouse_feedback_log(lambda: one.audit_engine, on_error=count_write_failures(one.metrics("mcp")))
+        )
     return fan_out_feedback(*sinks)
 
 

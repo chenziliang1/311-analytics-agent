@@ -279,6 +279,16 @@ class ObservabilityStack(Stack):
                 comparison_operator=cw.ComparisonOperator.GREATER_THAN_OR_EQUAL_TO_THRESHOLD,
                 treat_missing_data=cw.TreatMissingData.NOT_BREACHING,
             ),
+            cw.Alarm(
+                self, "AuditWriteFailed",
+                # The answer has already gone out when the insert fails, so
+                # nothing else notices: a role that lost its INSERT, or a
+                # writer role deployed before its grants, loses every row.
+                alarm_description="A query log or feedback row could not be written to the warehouse",
+                metric=_metric("AuditWriteFailures", "mcp"), threshold=1, evaluation_periods=1,
+                comparison_operator=cw.ComparisonOperator.GREATER_THAN_OR_EQUAL_TO_THRESHOLD,
+                treat_missing_data=cw.TreatMissingData.NOT_BREACHING,
+            ),
         ]
         for alarm in alarms:
             alarm.add_alarm_action(cw_actions.SnsAction(self.topic))

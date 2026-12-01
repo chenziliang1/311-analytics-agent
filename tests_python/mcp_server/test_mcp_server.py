@@ -10,6 +10,7 @@ serves, so none of them turns into a lie after a swap.
 import asyncio
 import dataclasses
 import json
+import types
 from pathlib import Path
 
 import pytest
@@ -858,3 +859,40 @@ class TestChartData:
         block = bound.structuredContent["block"]
         payload = json.loads(block.removeprefix("```chart\n").removesuffix("\n```"))
         assert payload["categories"] == ["a", "b"] and payload["series"] == [{"name": "rate", "values": [1.0, 2.0]}]
+
+
+class TestAuditWriteFailures:
+    """An insert that fails is dropped, as before, but no longer quietly."""
+
+    @staticmethod
+    def write_one(engine, on_error):
+        from agent_app.mcp_server.audit import warehouse_audit_log
+
+        write = warehouse_audit_log(engine, on_error=on_error)
+        # The future resolves normally: the failure is never raised.
+        write({"user_id": "octocat", "intent": "how many widgets", "sql": "SELECT 1"}).result(timeout=5)
+
+    def test_a_failed_insert_is_reported_and_not_raised(self, capsys):
+        # No CITYPULSE_AUDIT schema here: what a role without the INSERT looks like.
+        engine = sa.create_engine("sqlite://", poolclass=sa.pool.StaticPool, connect_args={"check_same_thread": False})
+        errors = []
+        self.write_one(engine, errors.append)
+        assert len(errors) == 1 and "QUERY_LOG" in str(errors[0])
+        assert "[Audit] QUERY_LOG insert failed" in capsys.readouterr().err
+
+    def test_an_engine_that_cannot_be_built_is_a_failed_insert(self, capsys):
+        def no_key():
+            raise FileNotFoundError("audit_rsa_key.p8")
+
+        errors = []
+        self.write_one(no_key, errors.append)
+        assert [type(e) for e in errors] == [FileNotFoundError]
+        assert "FileNotFoundError: audit_rsa_key.p8" in capsys.readouterr().err
+
+    def test_the_count_is_the_metric_the_alarm_watches(self):
+        from agent_app.mcp_server.audit import WRITE_FAILURES_METRIC, count_write_failures
+
+        puts = []
+        metrics = types.SimpleNamespace(put=lambda name, value: puts.append((name, value)))
+        count_write_failures(metrics)(RuntimeError("Insufficient privileges"))
+        assert puts == [(WRITE_FAILURES_METRIC, 1)] and WRITE_FAILURES_METRIC == "AuditWriteFailures"
