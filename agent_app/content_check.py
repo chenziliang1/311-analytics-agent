@@ -350,8 +350,47 @@ def check_semantic_layer(report: Report, db_tables: set[str] | None) -> bool:
         for name in sorted(semantic_layer_tables(registry) - db_tables):
             report.error("semantic-layer", f"reads table {name!r}, not in the warehouse")
             ok = False
+    # A compiled query goes through the same guard as a written one, and one
+    # the guard refuses falls back to the writer without a word: the metric
+    # would look fine and never be answered from its own definition.
+    for where, sql in _compiled_queries(registry):
+        for name in _refused_functions(sql):
+            report.error(
+                "semantic-layer",
+                f"{where} calls {name}(), which the query guard does not run "
+                f"(agent_app/sql_guard.py, _ALLOWED_FUNCTIONS)",
+            )
+            ok = False
     report.section("semantic layer", ok)
     return ok
+
+
+def _compiled_queries(registry) -> T.Iterator[tuple[str, str]]:
+    """
+    Each metric on its own, then by each dimension it can be combined with:
+    between them, every formula, filter, join and dimension expression.
+    """
+    from agent_app.semantic_layer.api import compile_metric
+
+    for metric in registry.metrics.values():
+        for dim in (None, *registry.dimensions):
+            try:
+                sql = compile_metric(registry, metric.name, None, [dim] if dim else [])
+            except Exception:
+                # Not every pair combines, and a metric that does not compile
+                # at all is another check's finding.
+                continue
+            yield f"metric {metric.name!r}" + (f" by {dim!r}" if dim else ""), sql.sql
+
+
+def _refused_functions(sql: str) -> list[str]:
+    """Unparseable SQL has no functions to report; running it finds that."""
+    from agent_app.sql_guard import unlisted_functions
+
+    try:
+        return unlisted_functions(sql)
+    except Exception:
+        return []
 
 
 def check_knowledge_index(report: Report) -> bool:
@@ -387,11 +426,14 @@ def check_knowledge_index(report: Report) -> bool:
 
 def check_golden_cases(report: Report) -> bool:
     """
-    Fail if data/eval/golden_cases.yml does not load.
+    Fail if data/eval/golden_cases.yml does not load, or a reference query
+    calls a function the query guard does not run.
 
     Its reference queries are checked by running them, which `agent-app grade`
     does first thing; this catches the cheaper mistake of a misspelled field
-    before anyone spends a model call finding it.
+    before anyone spends a model call finding it. The function check is about
+    the agent, not the reference: a question whose known-good answer needs a
+    function is one the writer will reach for it on, and be refused.
     """
     from agent_app.eval.model import load_golden_cases
 
@@ -422,8 +464,23 @@ def check_golden_cases(report: Report) -> bool:
             report.error("golden-cases", f"{extra}: case {dup!r} is also in the golden set")
             ok = False
         held_out += len(more)
+        ok = _check_reference_functions(report, extra, more) and ok
+    ok = _check_reference_functions(report, path, cases or []) and ok
     label = f"golden cases ({len(cases or [])}" + (f", {held_out} held out)" if held_out else ")")
     report.section(label, ok)
+    return ok
+
+
+def _check_reference_functions(report: Report, path: Path, cases) -> bool:
+    ok = True
+    for case in cases:
+        for name in _refused_functions(case.reference_sql):
+            report.error(
+                "golden-cases",
+                f"{path}: case {case.id!r} calls {name}(), which the query guard "
+                f"does not run (agent_app/sql_guard.py, _ALLOWED_FUNCTIONS)",
+            )
+            ok = False
     return ok
 
 

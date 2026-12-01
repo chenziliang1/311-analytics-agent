@@ -6,7 +6,7 @@ The guard against a fictional widget shop, never this dataset's tables.
 
 import pytest
 
-from agent_app.sql_guard import _BLOCKED_FUNCTIONS, guard_select
+from agent_app.sql_guard import _ALLOWED_FUNCTIONS, _BLOCKED_FUNCTIONS, guard_select, unlisted_functions
 
 TABLES = {"widget", "owner", "part"}
 SENSITIVE = {"owner.full_name", "owner.email"}
@@ -106,6 +106,87 @@ def test_every_blocked_function_is_refused_wherever_it_appears(name, template):
     assert result.blocked
     assert f"function {name} is not allowed" in result.blocked_reason
     assert not result.repairable
+
+
+@pytest.mark.parametrize(
+    "call, name",
+    [
+        # None of these is on the blocked list, and each used to run.
+        ("CURRENT_SCHEMA", "current_schema"),
+        ("CURRENT_ROLE()", "current_role"),
+        ("VERSION()", "version"),
+        ("CURRENT_SETTING('search_path')", "current_setting"),
+        ("NEXTVAL('widget_id_seq')", "nextval"),
+        ("PG_ADVISORY_LOCK(1)", "pg_advisory_lock"),
+        ("QUERY_TO_XML('SELECT 1', true, true, '')", "query_to_xml"),
+        ("AI_COMPLETE('some-model', 'hello')", "ai_complete"),
+        ("SNOWFLAKE.CORTEX.COMPLETE('some-model', 'hello')", "complete"),
+        ("a_function_someone_defined(id)", "a_function_someone_defined"),
+        ("RANDOM()", "random"),
+    ],
+)
+@pytest.mark.parametrize(
+    "template",
+    [
+        "SELECT {f} FROM widget",
+        "SELECT id FROM widget WHERE {f} IS NULL",
+        "WITH x AS (SELECT {f} AS v FROM widget) SELECT v FROM x",
+        "SELECT COUNT(*) FROM widget GROUP BY {f} ORDER BY 1",
+    ],
+)
+def test_a_function_not_on_the_list_is_refused_and_named_as_written(call, name, template):
+    result = guard(template.format(f=call))
+    assert result.blocked
+    assert f"function {name} is not one this tool runs" in result.blocked_reason
+    # Unlike a blocked function: reaching for an unlisted one is a slip the
+    # writer may correct once, with the name in front of it.
+    assert result.repairable
+
+
+def test_a_blocked_function_stays_a_boundary_beside_an_unlisted_one():
+    result = guard("SELECT VERSION(), pg_sleep(1) FROM widget")
+    assert "function pg_sleep is not allowed" in result.blocked_reason
+    assert not result.repairable
+
+
+def test_no_function_is_on_both_lists():
+    assert not _ALLOWED_FUNCTIONS & _BLOCKED_FUNCTIONS
+
+
+@pytest.mark.parametrize(
+    "sql",
+    [
+        "SELECT o.id, COUNT(*) AS n, COUNT(DISTINCT w.id), ROUND(AVG(w.id)::numeric, 2) "
+        "FROM widget w JOIN owner o ON o.id = w.owner_id "
+        "WHERE w.id > 0 AND (w.id < 9 OR NOT w.id = 5) GROUP BY o.id HAVING COUNT(*) > 1",
+        "SELECT SUM(CASE WHEN id > 1 THEN 1 ELSE 0 END)::float / NULLIF(COUNT(*), 0), "
+        "COUNT(*) FILTER (WHERE id > 1), COALESCE(MAX(id), 0), MIN(id) FROM widget",
+        "SELECT DATE_TRUNC('month', built_at) AS m, TO_CHAR(built_at, 'YYYY-MM'), "
+        "EXTRACT(DOW FROM built_at), EXTRACT(EPOCH FROM (shipped_at - built_at)) / 86400.0, "
+        "built_at + INTERVAL '30 days', built_at::date FROM widget WHERE built_at >= CURRENT_DATE - 90",
+        "SELECT id, ROW_NUMBER() OVER (ORDER BY id), RANK() OVER (PARTITION BY owner_id ORDER BY id), "
+        "LAG(id) OVER (ORDER BY id), LEAD(id) OVER (ORDER BY id), "
+        "SUM(id) OVER (ORDER BY id ROWS BETWEEN 2 PRECEDING AND CURRENT ROW) FROM widget",
+        "SELECT PERCENTILE_CONT(0.5) WITHIN GROUP (ORDER BY id), STDDEV(id), "
+        "BOOL_OR(id > 1), STRING_AGG(id::text, ',') FROM widget",
+        "SELECT LOWER(TRIM(name)), UPPER(name), LENGTH(name), SUBSTRING(name FROM 1 FOR 3), "
+        "name || '-' || id, REPLACE(name, 'a', 'b'), SPLIT_PART(name, '-', 1) FROM widget "
+        "WHERE name ILIKE 'w%' AND id IN (1, 2) AND id BETWEEN 1 AND 9",
+        "SELECT GREATEST(id, 1), LEAST(id, 9), ABS(id), CEIL(id / 2.0), FLOOR(id / 2.0), "
+        "POWER(id, 2), SQRT(id), LN(id), id % 2 FROM widget",
+        "SELECT owner_id, COUNT(*) FROM widget GROUP BY ROLLUP (owner_id)",
+        "SELECT id FROM widget w WHERE EXISTS (SELECT 1 FROM part p WHERE p.widget_id = w.id)",
+        "SELECT id FROM widget WHERE id = ANY(ARRAY[1, 2])",
+    ],
+)
+def test_what_an_analytics_query_is_made_of_is_on_the_list(sql):
+    assert unlisted_functions(sql) == []
+    assert not guard(sql).blocked
+
+
+def test_unlisted_functions_names_each_once_in_order():
+    sql = "SELECT VERSION(), RANDOM(), COUNT(*) FROM widget WHERE RANDOM() < 0.5 AND pg_sleep(1) IS NULL"
+    assert unlisted_functions(sql) == ["version", "random", "pg_sleep"]
 
 
 def test_root_personal_data_column_is_removed_with_a_warning():
