@@ -28,10 +28,21 @@ load = load_script("load")
 
 
 class Cursor:
-    """Records every statement. ``writer_exists`` is whether the account has the role."""
+    """
+    Records every statement. ``writer_exists`` is whether the account has the
+    role; ``login_exists``, whether it has a scoped warehouse's login role
+    (scoped.py), which an account that is only the demo does not.
+    """
 
-    def __init__(self, writer_exists=True, error="Role 'CITYPULSE_AUDIT_WRITER' does not exist or not authorized."):
+    def __init__(
+        self,
+        writer_exists=True,
+        error="Role 'CITYPULSE_AUDIT_WRITER' does not exist or not authorized.",
+        login_exists=False,
+        login_error="Role 'CITYPULSE_LOGIN' does not exist or not authorized.",
+    ):
         self.writer_exists, self.error, self.statements = writer_exists, error, []
+        self.login_exists, self.login_error = login_exists, login_error
 
     def execute(self, sql):
         from snowflake.connector.errors import ProgrammingError
@@ -39,6 +50,8 @@ class Cursor:
         self.statements.append(" ".join(sql.split()))
         if not self.writer_exists and "TO ROLE CITYPULSE_AUDIT_WRITER" in sql:
             raise ProgrammingError(self.error)
+        if not self.login_exists and sql.endswith("ROLE CITYPULSE_LOGIN"):
+            raise ProgrammingError(self.login_error)
         return self
 
     def fetchall(self):
@@ -76,10 +89,12 @@ def test_an_account_without_the_role_is_not_an_error_but_anything_else_is():
 def test_revoke_takes_both_inserts_from_the_query_role():
     cur = Cursor()
     load.step_audit_revoke(connection(cur))
-    assert cur.matching("REVOKE") == [
+    assert cur.matching("REVOKE", "CITYPULSE_RO") == [
         "REVOKE INSERT ON TABLE CITYPULSE_311.CITYPULSE_AUDIT.QUERY_LOG FROM ROLE CITYPULSE_RO",
         "REVOKE INSERT ON TABLE CITYPULSE_311.CITYPULSE_AUDIT.FEEDBACK FROM ROLE CITYPULSE_RO",
     ]
+    # No scoped login role in this account: tried once, and not an error.
+    assert len(cur.matching("REVOKE", "CITYPULSE_LOGIN")) == 1
     # The writer holds its grants before anything is taken from the query role.
     first_revoke = cur.statements.index(cur.matching("REVOKE")[0])
     assert len(cur.matching("GRANT INSERT", "CITYPULSE_AUDIT_WRITER")) == 2
@@ -93,12 +108,39 @@ def test_revoke_is_refused_while_nobody_else_could_write():
     assert cur.matching("REVOKE") == []
 
 
+def test_revoke_takes_them_from_a_scoped_warehouses_login_role_too(capsys):
+    """The other role users' queries are opened as: left holding INSERT, the split would be the demo's alone."""
+    cur = Cursor(login_exists=True)
+    load.step_audit_revoke(connection(cur))
+    assert cur.matching("REVOKE", "CITYPULSE_LOGIN") == [
+        "REVOKE INSERT ON TABLE CITYPULSE_311.CITYPULSE_AUDIT.QUERY_LOG FROM ROLE CITYPULSE_LOGIN",
+        "REVOKE INSERT ON TABLE CITYPULSE_311.CITYPULSE_AUDIT.FEEDBACK FROM ROLE CITYPULSE_LOGIN",
+    ]
+    assert "CITYPULSE_RO and CITYPULSE_LOGIN no longer hold INSERT" in capsys.readouterr().out
+    # Only the SELECT it reads the log with is left alone: nothing but INSERT is revoked.
+    assert all(s.startswith("REVOKE INSERT ON TABLE") for s in cur.matching("REVOKE"))
+
+
+def test_a_login_role_that_cannot_be_revoked_for_another_reason_is_an_error():
+    from snowflake.connector.errors import ProgrammingError
+
+    with pytest.raises(ProgrammingError):
+        load.step_audit_revoke(connection(Cursor(login_error="Insufficient privileges to operate on table")))
+
+
 def test_restore_is_the_two_grants_back():
     cur = Cursor()
     load.step_audit_restore(connection(cur))
-    assert cur.statements == [
+    assert cur.matching("CITYPULSE_RO") == [
         "GRANT INSERT ON TABLE CITYPULSE_311.CITYPULSE_AUDIT.QUERY_LOG TO ROLE CITYPULSE_RO",
         "GRANT INSERT ON TABLE CITYPULSE_311.CITYPULSE_AUDIT.FEEDBACK TO ROLE CITYPULSE_RO",
+    ]
+    assert len(cur.statements) == 3  # and one try at the login role this account does not have
+    scoped = Cursor(login_exists=True)
+    load.step_audit_restore(connection(scoped))
+    assert scoped.matching("CITYPULSE_LOGIN") == [
+        "GRANT INSERT ON TABLE CITYPULSE_311.CITYPULSE_AUDIT.QUERY_LOG TO ROLE CITYPULSE_LOGIN",
+        "GRANT INSERT ON TABLE CITYPULSE_311.CITYPULSE_AUDIT.FEEDBACK TO ROLE CITYPULSE_LOGIN",
     ]
 
 

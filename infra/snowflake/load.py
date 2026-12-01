@@ -30,8 +30,9 @@ Two more steps, never part of "everything", move the audit writes to a role
 of their own (the order is in the README, "The audit writer"):
 
     audit-revoke   CITYPULSE_RO loses its INSERT on the query log and
-                   feedback. Last, once the agent writes them as
-                   CITYPULSE_AUDIT_WRITER.
+                   feedback, and so does a scoped warehouse's login role
+                   (scoped.py) where the account has one. Last, once the
+                   agent writes them as CITYPULSE_AUDIT_WRITER.
     audit-restore  Gives that INSERT back: the rollback.
 
 Runs as CITYPULSE_LOADER_SVC with the key bootstrap.py generated. Idempotent:
@@ -71,6 +72,10 @@ POLICY = "ANALYTICS.CROSS_TENANT_INTERNAL"
 #: it; an account bootstrapped before it existed has none until that is run.
 AUDIT_WRITER = "CITYPULSE_AUDIT_WRITER"
 AUDIT_TABLES = ("QUERY_LOG", "FEEDBACK")
+#: What a scoped warehouse's agent connects as (scoped.py). Like CITYPULSE_RO
+#: it is a role users' queries are opened as, so the same rule decides whether
+#: it may write the audit tables. An account that is only the demo has none.
+LOGIN_ROLE = "CITYPULSE_LOGIN"
 #: The demo role sees this one tenant, and only through the policy.
 DEMO_ROLE, DEMO_TENANT_CODE = "CITYPULSE_TENANT_DEMO", "austin_tx"
 CHUNK_ROWS = 500_000
@@ -231,6 +236,23 @@ def grant_audit_writer(cur) -> bool:
     return True
 
 
+def login_role_audit_insert(cur, verb: str) -> bool:
+    """
+    GRANT the scoped login role its INSERT on the audit tables, or REVOKE it.
+
+    :return: False when the account has no such role, and nothing was done.
+    """
+    to = "TO" if verb == "GRANT" else "FROM"
+    try:
+        for table in AUDIT_TABLES:
+            run(cur, f"{verb} INSERT ON TABLE {DATABASE}.CITYPULSE_AUDIT.{table} {to} ROLE {LOGIN_ROLE}")
+    except snowflake.connector.errors.ProgrammingError as e:
+        if "does not exist" not in str(e):
+            raise
+        return False
+    return True
+
+
 def step_audit_revoke(conn) -> None:
     """
     The last step of the move: the role that runs users' queries stops being
@@ -242,16 +264,18 @@ def step_audit_revoke(conn) -> None:
                  "write the audit tables. Nothing was revoked.")
     for table in AUDIT_TABLES:
         run(cur, f"REVOKE INSERT ON TABLE {DATABASE}.CITYPULSE_AUDIT.{table} FROM ROLE CITYPULSE_RO")
-    log(f"CITYPULSE_RO no longer holds INSERT on {' or '.join(AUDIT_TABLES)}; {AUDIT_WRITER} does. "
-        "Check with `agent-app check-audit-role`.")
+    roles = "CITYPULSE_RO" + (f" and {LOGIN_ROLE}" if login_role_audit_insert(cur, "REVOKE") else "")
+    log(f"{roles} no longer hold{'' if ' and ' in roles else 's'} INSERT on {' or '.join(AUDIT_TABLES)}; "
+        f"{AUDIT_WRITER} does. Check with `agent-app check-audit-role`.")
 
 
 def step_audit_restore(conn) -> None:
-    """The rollback: CITYPULSE_RO may write the audit tables again."""
+    """The rollback: CITYPULSE_RO (and the scoped login role) may write the audit tables again."""
     cur = conn.cursor()
     for table in AUDIT_TABLES:
         run(cur, f"GRANT INSERT ON TABLE {DATABASE}.CITYPULSE_AUDIT.{table} TO ROLE CITYPULSE_RO")
-    log(f"CITYPULSE_RO holds INSERT on {' and '.join(AUDIT_TABLES)} again.")
+    roles = "CITYPULSE_RO" + (f" and {LOGIN_ROLE}" if login_role_audit_insert(cur, "GRANT") else "")
+    log(f"{roles} hold{'' if ' and ' in roles else 's'} INSERT on {' and '.join(AUDIT_TABLES)} again.")
 
 
 def step_secure(conn) -> None:

@@ -14,25 +14,32 @@ that role every tenant. Tenant scope is then the agent's to get right: it
 switches to a customer's role before their query, and a deployment that does
 not (its map was lost, or it says TENANT_SCOPE=off) reads everything. Here
 the connection's own role, CITYPULSE_LOGIN, is in no list and mapped to no
-tenant, and the role that sees every tenant, CITYPULSE_ANALYST, is one the
-agent switches to for a named internal analyst's query and for nothing else.
-A query nobody switched a role for returns no rows.
+tenant, and the role that sees every tenant, CITYPULSE_ANALYST, belongs to a
+second user, CITYPULSE_ANALYST_SVC: a named internal analyst's query runs on
+that user's connection and nothing else does. A query nobody switched a role
+for returns no rows, and the login user cannot switch to the analysts' role
+at all.
 
-    admin   Generates the key pair of CITYPULSE_SCOPED_SVC and renders
-            scoped.sql.template into tmp/: the two roles and the user, for an
-            ACCOUNTADMIN to run in a worksheet.
+    admin   Generates the key pairs of CITYPULSE_SCOPED_SVC and
+            CITYPULSE_ANALYST_SVC and renders scoped.sql.template into tmp/:
+            the two roles and the two users, for an ACCOUNTADMIN to run in a
+            worksheet.
     grant   As the loader: both roles get SELECT on ANALYTICS; the login role
-            also gets what the agent does with no user at all (the audit
-            tables, the role table, the switches). The policy is not changed
-            here: `load.py --step secure` rewrites it, and its list names
-            CITYPULSE_ANALYST and not CITYPULSE_LOGIN.
-    verify  Connects as CITYPULSE_SCOPED_SVC and counts: no row of any table
-            with a tenant_id as the login role, every tenant as the analysts'
-            role, one as the demo role, and no way to CITYPULSE_RO.
+            also gets what the agent does with no user at all (the role
+            table, the switches, and the audit tables: to read, and to write
+            only while the account has no CITYPULSE_AUDIT_WRITER). The policy
+            is not changed here: `load.py --step secure` rewrites it, and its
+            list names CITYPULSE_ANALYST and not CITYPULSE_LOGIN.
+    verify  Connects as both users and counts. As CITYPULSE_SCOPED_SVC: no
+            row of any table with a tenant_id as the login role, one tenant
+            as the demo role, and no way to CITYPULSE_ANALYST or
+            CITYPULSE_RO. As CITYPULSE_ANALYST_SVC: every tenant, and no way
+            to CITYPULSE_RO. And who may write the audit tables.
 
 Nothing here touches CITYPULSE_RO or its user: the demo keeps working as it
-did. The agent's side is SNOWFLAKE_USER, SNOWFLAKE_ROLE=CITYPULSE_LOGIN and
-TENANT_INTERNAL_ROLE=CITYPULSE_ANALYST (.env.defaults).
+did. The agent's side is SNOWFLAKE_USER, SNOWFLAKE_ROLE=CITYPULSE_LOGIN,
+TENANT_INTERNAL_ROLE=CITYPULSE_ANALYST and SNOWFLAKE_ANALYST_USER
+(.env.defaults).
 """
 
 import argparse
@@ -46,20 +53,24 @@ import bootstrap  # noqa: E402
 import load  # noqa: E402
 
 #: What the agent connects as. In no list of the row access policy.
-LOGIN_ROLE = "CITYPULSE_LOGIN"
+LOGIN_ROLE = load.LOGIN_ROLE
 #: What an internal analyst's query runs as. In the policy's list.
 ANALYST_ROLE = "CITYPULSE_ANALYST"
 USER, KEY = "CITYPULSE_SCOPED_SVC", "scoped"
+#: The one user that holds ANALYST_ROLE (SNOWFLAKE_ANALYST_USER).
+ANALYST_USER, ANALYST_KEY = "CITYPULSE_ANALYST_SVC", "analyst"
 AUDIT = f"{load.DATABASE}.CITYPULSE_AUDIT"
 
 
 def step_admin() -> None:
     sql = (HERE / "scoped.sql.template").read_text(encoding="utf-8")
     sql = sql.replace("{{SCOPED_PUBLIC_KEY}}", bootstrap.ensure_key(KEY))
+    sql = sql.replace("{{ANALYST_PUBLIC_KEY}}", bootstrap.ensure_key(ANALYST_KEY))
     out = bootstrap.REPO / "tmp" / "snowflake_scoped.sql"
     out.parent.mkdir(parents=True, exist_ok=True)
     out.write_text(sql, encoding="utf-8")
-    print(f"Private key: {bootstrap.private_key_path(KEY)} (mode 600, not printed)")
+    for key in (KEY, ANALYST_KEY):
+        print(f"Private key: {bootstrap.private_key_path(key)} (mode 600, not printed)")
     print(f"Admin SQL:   {out}")
 
 
@@ -74,15 +85,27 @@ def step_grant(conn) -> None:
         # in a table with a tenant_id; the shared lookups it reads in full,
         # as every tenant's role does.
         load.run(cur, f"GRANT SELECT ON ALL TABLES IN SCHEMA {load.DATABASE}.ANALYTICS TO ROLE {role}")
-    # What the agent does with no user: write the audit log and feedback,
-    # read the login -> role table and the operator's switches.
+    # What the agent does with no user: read the audit log and feedback
+    # (`agent-app feedback`), the login -> role table and the operator's
+    # switches.
     load.run(cur, f"GRANT USAGE ON SCHEMA {AUDIT} TO ROLE {LOGIN_ROLE}")
-    for table in ("QUERY_LOG", "FEEDBACK"):
-        load.run(cur, f"GRANT SELECT, INSERT ON TABLE {AUDIT}.{table} TO ROLE {LOGIN_ROLE}")
+    for table in load.AUDIT_TABLES:
+        load.run(cur, f"GRANT SELECT ON TABLE {AUDIT}.{table} TO ROLE {LOGIN_ROLE}")
     for table in (load.USER_ROLE_TABLE, load.SWITCH_TABLE):
         load.run(cur, f"GRANT SELECT ON TABLE {table} TO ROLE {LOGIN_ROLE}")
+    # Who writes them is CITYPULSE_RO's rule (load.py, step secure): the
+    # writer role where the account has one, and the role users' queries are
+    # opened as only where it does not. Nothing is taken away here: an INSERT
+    # granted before the writer role existed stays until `load.py --step
+    # audit-revoke`, and `verify` fails until then.
+    if load.grant_audit_writer(cur):
+        writes = f"{load.AUDIT_WRITER} writes the audit tables"
+    else:
+        for table in load.AUDIT_TABLES:
+            load.run(cur, f"GRANT INSERT ON TABLE {AUDIT}.{table} TO ROLE {LOGIN_ROLE}")
+        writes = f"it writes the audit tables too (the account has no {load.AUDIT_WRITER} role)"
     load.log(f"grants: {LOGIN_ROLE} = SELECT on ANALYTICS (no tenant's rows), the audit tables, the role "
-             f"table and the switches; {ANALYST_ROLE} = SELECT on ANALYTICS")
+             f"table and the switches; {writes}; {ANALYST_ROLE} = SELECT on ANALYTICS")
 
 
 def tenant_tables(cur) -> list[str]:
@@ -91,10 +114,22 @@ def tenant_tables(cur) -> list[str]:
         WHERE table_schema = 'ANALYTICS' AND column_name = 'TENANT_ID' ORDER BY table_name""")]
 
 
-def step_verify(conn, scoped) -> bool:
+def insert_holders(cur) -> set[str]:
+    """The roles that hold INSERT on either audit table, as the tables' owner sees the grants."""
+    holders = set()
+    for table in load.AUDIT_TABLES:
+        cur.execute(f"SHOW GRANTS ON TABLE {AUDIT}.{table}")
+        names = [d[0] for d in cur.description]
+        privilege, grantee = names.index("privilege"), names.index("grantee_name")
+        holders |= {row[grantee] for row in cur.fetchall() if row[privilege] == "INSERT"}
+    return holders
+
+
+def step_verify(conn, scoped, analyst) -> bool:
     """
     :param conn: The loader's connection: what there is to see.
     :param scoped: CITYPULSE_SCOPED_SVC's, as the agent would open it.
+    :param analyst: CITYPULSE_ANALYST_SVC's, the internal analysts' own.
     """
     import snowflake.connector
 
@@ -105,7 +140,14 @@ def step_verify(conn, scoped) -> bool:
         ok &= passed
         load.log(f"{'PASS' if passed else 'FAIL'}  {msg}")
 
-    cur, scur = conn.cursor(), scoped.cursor()
+    def cannot_take(cursor, user: str, role: str, fix: str = "") -> None:
+        try:
+            cursor.execute(f"USE ROLE {role}")
+            check(False, f"{user} was able to take {role}{fix}")
+        except snowflake.connector.errors.ProgrammingError:
+            check(True, f"{user} cannot take {role}")
+
+    cur, scur, acur = conn.cursor(), scoped.cursor(), analyst.cursor()
     every = load.run(cur, "SELECT COUNT(*) FROM ANALYTICS.TENANTS")[0][0]
     tables = tenant_tables(cur)
 
@@ -120,21 +162,41 @@ def step_verify(conn, scoped) -> bool:
         WHERE table_schema = 'ANALYTICS'""")[0][0]
     check(columns > 0, f"{LOGIN_ROLE} reads the table definitions ({columns} columns)")
 
-    scur.execute(f"USE ROLE {ANALYST_ROLE}")
-    rows = load.run(scur, "SELECT COUNT(*) FROM ANALYTICS.TENANTS")[0][0]
-    check(rows == every and every > 0, f"{ANALYST_ROLE} sees {rows} of {every} tenants")
+    # The role that sees every tenant is the other user's: with it in reach
+    # here, a second connection would separate nothing.
+    cannot_take(scur, USER, ANALYST_ROLE, f": REVOKE ROLE {ANALYST_ROLE} FROM USER {USER} (scoped.sql.template)")
     scur.execute(f"USE ROLE {load.DEMO_ROLE}")
     rows = load.run(scur, "SELECT COUNT(*) FROM ANALYTICS.TENANTS")[0][0]
     check(rows == 1, f"{load.DEMO_ROLE} sees {rows} row(s) of TENANTS")
-    try:
-        scur.execute("USE ROLE CITYPULSE_RO")
-        check(False, f"{USER} was able to take CITYPULSE_RO")
-    except snowflake.connector.errors.ProgrammingError:
-        check(True, f"{USER} cannot take CITYPULSE_RO")
+    cannot_take(scur, USER, "CITYPULSE_RO")
     # And back, as the agent puts the connection after each query.
     scur.execute(f"USE ROLE {LOGIN_ROLE}")
     rows = load.run(scur, "SELECT COUNT(*) FROM ANALYTICS.TENANTS")[0][0]
     check(rows == 0, f"back as {LOGIN_ROLE}: {rows} row(s) of TENANTS")
+
+    role = load.run(acur, "SELECT CURRENT_ROLE()")[0][0]
+    check(role == ANALYST_ROLE, f"{ANALYST_USER} connects as {role}")
+    rows = load.run(acur, "SELECT COUNT(*) FROM ANALYTICS.TENANTS")[0][0]
+    check(rows == every and every > 0, f"{ANALYST_ROLE} sees {rows} of {every} tenants")
+    cannot_take(acur, ANALYST_USER, "CITYPULSE_RO")
+
+    # Who may write the audit tables: the writer role alone where the account
+    # has one, the login role where it does not. Never the analysts' role.
+    holders = insert_holders(cur)
+    check(ANALYST_ROLE not in holders,
+          f"{ANALYST_ROLE} holds INSERT on the audit tables: it is there to read" if ANALYST_ROLE in holders
+          else f"{ANALYST_ROLE} holds no INSERT on the audit tables")
+    if load.AUDIT_WRITER in holders:
+        check(LOGIN_ROLE not in holders,
+              f"{LOGIN_ROLE} still holds INSERT on the audit tables beside {load.AUDIT_WRITER}: "
+              "`load.py --step audit-revoke`, once the agent writes as the writer role"
+              if LOGIN_ROLE in holders
+              else f"{load.AUDIT_WRITER} writes the audit tables and {LOGIN_ROLE} holds no INSERT")
+    else:
+        check(LOGIN_ROLE in holders,
+              f"{LOGIN_ROLE} writes the audit tables (the account has no {load.AUDIT_WRITER} role)"
+              if LOGIN_ROLE in holders
+              else "nobody the agent connects as may write the audit tables: `scoped.py grant`")
     return ok
 
 
@@ -151,8 +213,10 @@ def main() -> None:
         step_grant(conn)
     else:
         scoped = load.connect(USER, KEY, LOGIN_ROLE)
-        ok = step_verify(conn, scoped)
+        analyst = load.connect(ANALYST_USER, ANALYST_KEY, ANALYST_ROLE)
+        ok = step_verify(conn, scoped, analyst)
         scoped.close()
+        analyst.close()
     conn.close()
     sys.exit(0 if ok else 1)
 
