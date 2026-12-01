@@ -98,13 +98,19 @@ Ask = T.Callable[[str], tuple[str, float]]
 Reference = T.Callable[[CanaryCase], list[float]]
 
 
-def compiled_reference(engine, registry: SemanticRegistry, dialect: str) -> Reference:  # pragma: no cover - needs a database
+def compiled_reference(
+    engine, registry: SemanticRegistry, dialect: str, run_as: dict | None = None
+) -> Reference:  # pragma: no cover - needs a database
+    """
+    :param run_as: The role the reference is read as, where the connection's
+        own sees no tenant (``TenantAccess.internal_run_as``).
+    """
     from .sql_guard import transpile_sql
     from .sql_utils import fetch_rows
 
     def reference(case: CanaryCase) -> list[float]:
         compiled = compile_metric(registry, case.metric, case.time_window, [case.dimension] if case.dimension else [])
-        result = fetch_rows(engine, transpile_sql(compiled.sql, dialect), 500, timeout_seconds=120)
+        result = fetch_rows(engine, transpile_sql(compiled.sql, dialect), 500, timeout_seconds=120, **(run_as or {}))
         if result.error:
             raise RuntimeError(f"reference query failed: {result.error}")
         index = result.columns.index(case.metric)

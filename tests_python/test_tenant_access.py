@@ -6,16 +6,53 @@ Who runs as which role. Fictional roles throughout.
 
 import pytest
 
-from agent_app.tenant_access import TenantAccess, check_role_name, parse_role_map
+from agent_app.tenant_access import (
+    NOT_CONFIGURED,
+    RoleDirectory,
+    TenantAccess,
+    check_role_name,
+    parse_role_map,
+    parse_scope,
+)
 
 
-def test_nothing_configured_switches_nothing():
-    """A deployment serving internal staff only: everyone is the connection's role."""
-    access = TenantAccess(internal_role="SHOP_RO")
+def test_scope_switched_off_switches_nothing():
+    """A deployment serving internal staff only, and saying so: everyone is the connection's role."""
+    access = TenantAccess(internal_role="SHOP_RO", unscoped=True)
     assert not access.enabled
     for user in ("ada", "", None, "anonymous"):
         decision = access.role_for(user)
         assert (decision.role, decision.switch, decision.refused) == (None, False, None)
+
+
+def test_nothing_configured_refuses_everyone():
+    """
+    Fail closed: no map and no word that there should be none is what a lost
+    configuration looks like, so it must not be what serving everyone looks like.
+    """
+    access = TenantAccess(internal_role="SHOP_RO")
+    assert not access.enabled and not access.unscoped
+    for user in ("ada", "", None, "anonymous"):
+        decision = access.role_for(user)
+        assert (decision.role, decision.switch, decision.refused) == (None, False, NOT_CONFIGURED)
+    assert "TENANT_SCOPE=off" in NOT_CONFIGURED
+
+
+def test_scope_on_with_nobody_mapped_refuses_each_user_by_name():
+    access = TenantAccess(internal_role="SHOP_RO", configured=True)
+    assert access.enabled and "'ada'" in access.role_for("ada").refused
+
+
+@pytest.mark.parametrize("text, scope", [(None, None), ("", None), ("  ", None), ("on", "on"), (" OFF ", "off")])
+def test_parse_scope(text, scope):
+    assert parse_scope(text) == scope
+
+
+@pytest.mark.parametrize("text", ["true", "0", "disabled", "on,off"])
+def test_parse_scope_rejects_anything_but_on_and_off(text):
+    """A switch this consequential is not guessed at: "false" must not read as either."""
+    with pytest.raises(ValueError, match="TENANT_SCOPE"):
+        parse_scope(text)
 
 
 def test_mapped_user_runs_as_their_role():
@@ -24,10 +61,110 @@ def test_mapped_user_runs_as_their_role():
     assert (decision.role, decision.switch, decision.refused) == ("SHOP_PLANT_NORTH", True, None)
 
 
-def test_a_user_mapped_to_the_internal_role_needs_no_switch():
-    access = TenantAccess(internal_role="SHOP_RO", user_roles={"bo": "SHOP_RO"})
+def test_an_internal_user_runs_as_the_connection_with_no_switch():
+    access = TenantAccess(internal_role="SHOP_RO", internal_users=frozenset({"bo"}))
+    assert access.enabled
     decision = access.role_for("bo")
-    assert (decision.role, decision.switch) == ("SHOP_RO", False)
+    assert (decision.role, decision.switch, decision.refused) == ("SHOP_RO", False, None)
+    # Naming the analysts scopes everyone else: with no map for them, refused.
+    assert access.role_for("ada").refused and access.role_for(None).refused
+    assert access.role_for("Bo").refused  # logins are matched as written, like the map
+    assert decision.internal and access.connection_role == "SHOP_RO" and access.internal_run_as == {}
+
+
+def test_with_a_login_role_an_internal_user_switches_to_the_analysts_role():
+    """The connection sees no tenant, so seeing every tenant is a switch like any other user's."""
+    access = TenantAccess(internal_role="SHOP_ANALYST", login_role="SHOP_LOGIN", internal_users=frozenset({"bo"}))
+    decision = access.role_for("bo")
+    assert (decision.role, decision.switch, decision.internal, decision.refused) == ("SHOP_ANALYST", True, True, None)
+    assert access.connection_role == "SHOP_LOGIN"
+    assert access.internal_run_as == dict(role="SHOP_ANALYST", restore_role="SHOP_LOGIN")
+    # Being named is still the one way to it.
+    assert access.role_for("ada").refused and access.role_for(None).refused
+
+
+def test_with_a_login_role_the_map_cannot_hand_out_the_analysts_role():
+    access = TenantAccess(
+        internal_role="SHOP_ANALYST", login_role="SHOP_LOGIN",
+        user_roles={"mallory": "shop_analyst", "ada": "SHOP_PLANT_NORTH"},
+    )
+    refused = access.role_for("mallory")
+    assert refused.role is None and "internal analysts' role shop_analyst" in refused.refused
+    ada = access.role_for("ada")
+    assert (ada.role, ada.switch, ada.internal) == ("SHOP_PLANT_NORTH", True, False)
+
+
+@pytest.mark.parametrize("role", ["SHOP_RO", "shop_ro", "Shop_Ro"])
+def test_the_map_cannot_hand_out_the_internal_role(role):
+    """
+    One wrong role in one row must not make a customer's user an analyst over
+    every tenant; the warehouse folds case, so the spelling does not matter.
+    """
+    access = TenantAccess(internal_role="SHOP_RO", user_roles={"bo": role})
+    decision = access.role_for("bo")
+    assert (decision.role, decision.switch) == (None, False)
+    assert "service role" in decision.refused and "TENANT_INTERNAL_USERS" in decision.refused
+
+
+def test_a_default_of_the_internal_role_refuses_everyone_unmapped():
+    access = TenantAccess(internal_role="SHOP_RO", user_roles={"ada": "SHOP_PLANT_NORTH"}, default_role="SHOP_RO")
+    assert access.role_for("ada").role == "SHOP_PLANT_NORTH"
+    assert "service role" in access.role_for("cy").refused and "service role" in access.role_for(None).refused
+
+
+def test_a_role_table_row_cannot_hand_out_the_internal_role():
+    """Whoever may write the role table decides which tenant a user sees, not whether they see all of them."""
+    rows = RoleDirectory(lambda: [("ada", "SHOP_PLANT_NORTH"), ("mallory", "SHOP_RO")])
+    access = TenantAccess(internal_role="SHOP_RO", user_roles=rows, configured=True)
+    assert access.role_for("ada").role == "SHOP_PLANT_NORTH"
+    assert "service role" in access.role_for("mallory").refused
+
+
+@pytest.mark.parametrize("role", ["SHOP_LOADER", "shop_loader", "ACCOUNTADMIN", "sysadmin", "SecurityAdmin"])
+def test_the_map_cannot_hand_out_any_role_the_policy_lets_through(role):
+    """
+    The service role is one name in the policy's list. The loader's is another,
+    listed by the deployment; the account's administrators need no listing.
+    """
+    access = TenantAccess(
+        internal_role="SHOP_RO", user_roles={"bo": role}, cross_tenant_roles=frozenset({"SHOP_LOADER"})
+    )
+    decision = access.role_for("bo")
+    assert (decision.role, decision.switch) == (None, False)
+    assert "shows every tenant" in decision.refused
+
+
+def test_a_role_table_row_or_a_default_cannot_hand_one_out_either():
+    rows = RoleDirectory(lambda: [("ada", "SHOP_PLANT_NORTH"), ("mallory", "shop_loader")])
+    access = TenantAccess(
+        internal_role="SHOP_RO", user_roles=rows, configured=True, default_role="SYSADMIN",
+        cross_tenant_roles=frozenset({"SHOP_LOADER"}),
+    )
+    assert access.role_for("ada").role == "SHOP_PLANT_NORTH"
+    assert "shows every tenant" in access.role_for("mallory").refused
+    assert "shows every tenant" in access.role_for("someone-new").refused
+
+
+def test_parse_roles_folds_case_and_checks_names():
+    from agent_app.tenant_access import parse_roles
+
+    assert parse_roles(" shop_loader, SYSADMIN ,") == {"SHOP_LOADER", "SYSADMIN"}
+    assert parse_roles(None) == frozenset()
+    with pytest.raises(ValueError):
+        parse_roles("SHOP LOADER; DROP")
+
+
+def test_with_no_internal_role_nothing_is_mistaken_for_it():
+    """PostgreSQL: the connection has no role to name, so no mapped role can be it."""
+    access = TenantAccess(internal_role=None, user_roles={"ada": "SHOP_PLANT_NORTH"})
+    assert access.role_for("ada").role == "SHOP_PLANT_NORTH"
+
+
+def test_parse_logins():
+    from agent_app.tenant_access import parse_logins
+
+    assert parse_logins(" alice, Bob ,,") == frozenset({"alice", "Bob"})
+    assert parse_logins(None) == parse_logins("") == frozenset()
 
 
 def test_unmapped_user_gets_the_default_role():
@@ -114,10 +251,11 @@ class TestRoleDirectory:
         clock["t"] = 301
         assert access.role_for("ada").role == "SHOP_PLANT_NORTH"
 
-    def test_an_unconfigured_empty_map_is_still_no_scope(self):
-        """A deployment with no map, table or default serves internal staff only."""
+    def test_an_unconfigured_empty_map_is_not_scope_and_not_permission(self):
+        """An empty map nobody declared is nothing configured: no scope to apply, and nobody runs."""
         d, _, _, _ = self.directory([[]])
-        assert not TenantAccess(internal_role="SHOP_RO", user_roles=d).enabled
+        access = TenantAccess(internal_role="SHOP_RO", user_roles=d)
+        assert not access.enabled and access.role_for("ada").refused
 
     def test_a_bad_role_name_in_the_table_fails_the_read(self):
         rows = [[("ada", "SHOP RO; DROP")]]

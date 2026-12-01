@@ -41,15 +41,21 @@ class ReplayResult:
 
 
 def replay(
-    engine: sa.Engine, registry: SemanticRegistry, dialect: str = "postgres"
+    engine: sa.Engine,
+    registry: SemanticRegistry,
+    dialect: str = "postgres",
+    run_as: T.Optional[dict] = None,
 ) -> list[ReplayResult]:
     """
     Run every metric that declares a ``replay`` block. Never raises.
 
     :param dialect: The warehouse's SQL dialect. Metrics are written in
         PostgreSQL and transpiled exactly as the agent's queries are.
+    :param run_as: The role the reference values are read as, where the
+        connection's own sees no tenant (``TenantAccess.internal_run_as``).
     """
     from ..sql_guard import transpile_sql
+    from ..sql_utils import fetch_rows
 
     results = []
     for metric in registry.metrics.values():
@@ -60,9 +66,12 @@ def replay(
         actual: T.Optional[float] = None
         error = None
         try:
-            with engine.connect() as conn:
-                row = conn.execute(sa.text(transpile_sql(query.sql, dialect))).mappings().one()
-            actual = float(row[metric.name])
+            result = fetch_rows(engine, transpile_sql(query.sql, dialect), 1, **(run_as or {}))
+            if result.error:
+                error = result.error
+            else:
+                [row] = result.rows
+                actual = float(row[result.columns.index(metric.name)])
         except Exception as e:
             error = f"{type(e).__name__}: {e}"
         results.append(

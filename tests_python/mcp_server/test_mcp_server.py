@@ -23,6 +23,7 @@ from agent_app.mcp_server.visualize import build_chart
 from agent_app.mcp_server.warehouse import WarehouseDeps, answer
 from agent_app.semantic_layer.api import load_registry
 from agent_app.sql_utils import new_sqlite_engine
+from agent_app.tenant_access import TenantAccess
 
 LAYER = {
     "metrics/defect_rate.yml": """
@@ -118,6 +119,9 @@ def make_deps(engine, registry, writer, audit_log):
         writer=writer,
         audit=audit_log.append,
         dialect="sqlite",
+        # A shop of internal analysts, and it has to say so: with nothing
+        # configured every query is refused (TestTenantScope).
+        tenant_access=TenantAccess(internal_role=None, unscoped=True),
     )
 
 
@@ -693,11 +697,91 @@ class TestTenantScope:
         assert fetches == [("SHOP_PLANT_NORTH", "SHOP_RO")]
         assert log[0]["query_role"] == "SHOP_PLANT_NORTH"
 
+    def test_with_nothing_configured_every_query_is_refused_before_the_writer(self, engine, registry, fetches):
+        """A deployment whose scope settings went missing is not one that serves everyone."""
+        writer, log = ScriptedWriter(sql("SELECT COUNT(*) AS n FROM widget")), []
+        deps = dataclasses.replace(make_deps(engine, registry, writer, log), tenant_access=WarehouseDeps.__dataclass_fields__["tenant_access"].default_factory())
+        out = answer(deps, "how many widgets", user_id="ada")
+        assert out.status == "blocked" and "tenant scope is not configured" in out.warning
+        assert fetches == [] and writer.requests == []
+        assert log[0]["status"] == "blocked"
+
+    def test_scope_switched_off_runs_everyone_as_the_connection(self, engine, registry, fetches):
+        deps = self.scoped_deps(engine, registry, ScriptedWriter(sql("SELECT COUNT(*) AS n FROM widget")), [],
+                                unscoped=True)
+        assert answer(deps, "how many widgets", user_id="ada").status == "ok"
+        assert fetches == [(None, None)]
+
     def test_an_internal_user_switches_nothing(self, engine, registry, fetches):
         deps = self.scoped_deps(engine, registry, ScriptedWriter(sql("SELECT COUNT(*) AS n FROM widget")), [],
-                                user_roles={"bo": "SHOP_RO"})
-        answer(deps, "how many widgets", user_id="bo")
+                                internal_users=frozenset({"bo"}))
+        assert answer(deps, "how many widgets", user_id="bo").status == "ok"
         assert fetches == [(None, None)]
+
+    def test_scope_switched_off_on_a_connection_that_sees_no_tenant_runs_nothing(self, engine, registry, fetches):
+        """The warehouse scopes its users and this deployment says "off": a refusal, not empty answers."""
+        from agent_app.tenant_check import SEES_NO_TENANT
+
+        writer, log = ScriptedWriter(sql("SELECT COUNT(*) AS n FROM widget")), []
+        deps = dataclasses.replace(
+            self.scoped_deps(engine, registry, writer, log, unscoped=True), verify_unscoped=lambda: SEES_NO_TENANT
+        )
+        out = answer(deps, "how many widgets", user_id="ada")
+        assert out.status == "blocked" and "its warehouse role sees no tenant" in out.warning
+        assert fetches == [] and writer.requests == []
+        assert log[0]["status"] == "blocked"
+
+    def test_with_a_login_role_an_internal_user_switches_to_the_analysts_role(self, engine, registry, fetches):
+        """The connection's own role sees nothing; every query that sees rows switched to get them."""
+        from agent_app.tenant_access import TenantAccess
+
+        asked, log = [], []
+        count = sql("SELECT COUNT(*) AS n FROM widget")
+        deps = dataclasses.replace(
+            make_deps(engine, registry, ScriptedWriter(count, count), log),
+            tenant_access=TenantAccess(
+                internal_role="SHOP_ANALYST", login_role="SHOP_LOGIN",
+                internal_users=frozenset({"bo"}), user_roles={"ada": "SHOP_PLANT_NORTH"},
+            ),
+            verify_role=lambda role: asked.append(role),
+        )
+        assert answer(deps, "how many widgets", user_id="bo").status == "ok"
+        # Named, and the role is meant to see every tenant: not asked what it sees.
+        assert fetches == [("SHOP_ANALYST", "SHOP_LOGIN")] and asked == []
+        assert log[0]["query_role"] == "SHOP_ANALYST"
+        assert answer(deps, "how many widgets", user_id="ada").status == "ok"
+        assert fetches[-1] == ("SHOP_PLANT_NORTH", "SHOP_LOGIN") and asked == ["SHOP_PLANT_NORTH"]
+        # Nobody runs as the login role: unnamed is refused, as it always was.
+        assert answer(deps, "how many widgets", user_id="cy").status == "blocked" and len(fetches) == 2
+
+    def test_a_user_mapped_to_the_service_role_is_refused_not_run_unscoped(self, engine, registry, fetches):
+        """The misconfiguration this guards: one row naming the role that sees every tenant."""
+        writer, log = ScriptedWriter(sql("SELECT COUNT(*) AS n FROM widget")), []
+        deps = self.scoped_deps(engine, registry, writer, log, user_roles={"ada": "SHOP_RO"})
+        out = answer(deps, "how many widgets", user_id="ada")
+        assert out.status == "blocked" and "service role" in out.warning
+        assert fetches == [] and writer.requests == []
+        assert log[0]["status"] == "blocked"
+
+    def test_a_role_the_warehouse_check_refuses_runs_nothing(self, engine, registry, fetches):
+        """The role's name is fine and the map is right; what the role sees is not."""
+        writer, log, asked = ScriptedWriter(sql("SELECT COUNT(*) AS n FROM widget")), [], []
+
+        def verify(role):
+            asked.append(role)
+            return f"the warehouse role {role} sees every tenant; it may not run a user's query"
+
+        deps = dataclasses.replace(
+            self.scoped_deps(engine, registry, writer, log, user_roles={"ada": "SHOP_ADMIN"},
+                             internal_users=frozenset({"bo"})),
+            verify_role=verify,
+        )
+        out = answer(deps, "how many widgets", user_id="ada")
+        assert out.status == "blocked" and "SHOP_ADMIN sees every tenant" in out.warning
+        assert asked == ["SHOP_ADMIN"] and fetches == [] and writer.requests == []
+        assert log[0]["status"] == "blocked"
+        # An internal user switches to no role, so there is none to ask about.
+        assert answer(deps, "how many widgets", user_id="bo").status == "ok" and asked == ["SHOP_ADMIN"]
 
     def test_a_compiled_query_runs_as_the_users_role_too(self, engine, registry, fetches):
         """The fast path skips the writer, not the role."""
