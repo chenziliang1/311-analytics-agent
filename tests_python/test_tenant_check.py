@@ -106,9 +106,16 @@ def test_a_failed_service_count_fails_the_check_without_asking_any_role(fetches)
 
 
 def test_with_scoping_off_nothing_is_asked(fetches):
-    report = check_tenant_roles(None, TenantAccess(internal_role="SHOP_RO"))
+    report = check_tenant_roles(None, TenantAccess(internal_role="SHOP_RO", unscoped=True))
     assert report.ok and not report.enabled and fetches.calls == []
-    assert "scoping is off" in render(report)
+    assert "scoping is off (TENANT_SCOPE=off)" in render(report)
+
+
+def test_nothing_configured_is_a_failure_not_scoping_off(fetches):
+    """Every query would be refused; a check that said "off, nothing to do" would be the last to notice."""
+    report = check_tenant_roles(None, TenantAccess(internal_role="SHOP_RO"))
+    assert not report.ok and not report.enabled and fetches.calls == []
+    assert render(report).startswith("FAIL") and "not configured" in render(report)
 
 
 class TestCommand:
@@ -125,11 +132,18 @@ class TestCommand:
         monkeypatch.setattr("agent_app.one.api.one.engine", None, raising=False)
 
     def test_scoping_off_exits_zero_and_says_so(self, monkeypatch, fetches, capsys):
-        self.configure(monkeypatch)
+        self.configure(monkeypatch, unscoped=True)
         with pytest.raises(SystemExit) as exc:
             cli.Cli().check_tenant_roles()
         assert exc.value.code == 0 and fetches.calls == []
         assert "scoping is off" in capsys.readouterr().out
+
+    def test_nothing_configured_exits_one(self, monkeypatch, fetches, capsys):
+        self.configure(monkeypatch)
+        with pytest.raises(SystemExit) as exc:
+            cli.Cli().check_tenant_roles()
+        assert exc.value.code == 1 and fetches.calls == []
+        assert "every query is refused" in capsys.readouterr().out
 
     def test_a_problem_exits_one(self, monkeypatch, fetches):
         fetches.seen["SHOP_PLANT_SOUTH"] = 0

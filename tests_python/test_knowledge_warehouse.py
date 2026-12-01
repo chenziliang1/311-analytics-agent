@@ -34,7 +34,7 @@ def real_deps(**access):
 
 @pytest.mark.warehouse
 def test_an_internal_user_sees_every_tenant_and_reads_a_profile():
-    deps = real_deps()
+    deps = real_deps(unscoped=True)
     index = source_index(deps, user_id="analyst")
     assert index.status == "ok", index.warning
     tenants = [line for line in index.index.splitlines() if line.startswith("- [tenant/")]

@@ -252,10 +252,16 @@ class Config:
     #: from Secrets Manager. Locally, snowflake_private_key_path is simpler.
     snowflake_private_key: str | None = dataclasses.field(default=None)
     snowflake_private_key_path: str | None = dataclasses.field(default=None)
+    #: "off": every user is an internal analyst and runs as the connection's
+    #: role. "on": every user is scoped by the settings below, and one they do
+    #: not cover is refused. None (not set): scoped if any of them is set, and
+    #: with none set every query is refused -- a deployment whose
+    #: configuration went missing must not come up serving every tenant to
+    #: everyone. "off" beside a map is an error, not a way to park one.
+    tenant_scope: str | None = dataclasses.field(default=None)
     #: Per-user tenant scope: sign-in login -> the warehouse role that user's
     #: queries run as, so the row access policy sees their tenant's role and
-    #: not the service connection's cross-tenant one. Empty, with no default
-    #: role: every user is internal and nothing is switched. See tenant_access.
+    #: not the service connection's cross-tenant one. See tenant_access.
     tenant_role_map: dict[str, str] = dataclasses.field(default_factory=dict)
     #: The role for a signed-in user the map does not name. None refuses
     #: their queries once a map is set: an unknown user is not an internal one.
@@ -311,8 +317,9 @@ class Config:
                 "Point it at a DynamoDB table whose partition key is `app_id` (S), "
                 "or turn the cap off in .env.defaults."
             )
-        from .tenant_access import check_role_name
+        from .tenant_access import SCOPE_OFF, check_role_name, parse_scope
 
+        self.tenant_scope = parse_scope(self.tenant_scope)
         self.tenant_role_map = {
             login: check_role_name(role, "TENANT_ROLE_MAP role")
             for login, role in (self.tenant_role_map or {}).items()
@@ -323,6 +330,23 @@ class Config:
             from .tenant_access import check_table_name
 
             check_table_name(self.tenant_role_table, "TENANT_ROLE_TABLE")
+        if self.tenant_scope == SCOPE_OFF:
+            mapped = [
+                name
+                for name, value in (
+                    ("TENANT_ROLE_MAP", self.tenant_role_map),
+                    ("TENANT_DEFAULT_ROLE", self.tenant_default_role),
+                    ("TENANT_ROLE_TABLE", self.tenant_role_table),
+                )
+                if value
+            ]
+            if mapped:
+                # A map that is set and not applied reads, to whoever set it,
+                # as scope that is on.
+                raise ValueError(
+                    f"TENANT_SCOPE is off but {', '.join(mapped)} is set. Set TENANT_SCOPE=on "
+                    "to scope users by it, or remove it to run every user as the service role."
+                )
         if self.switch_table is not None:
             from .tenant_access import check_table_name
 
@@ -384,14 +408,15 @@ class Config:
     @property
     def tenant_access(self):
         """Who runs as which warehouse role; see :mod:`agent_app.tenant_access`."""
-        from .tenant_access import TenantAccess
+        from .tenant_access import SCOPE_OFF, SCOPE_ON, TenantAccess
 
         return TenantAccess(
             internal_role=self.snowflake_role if self.warehouse == "snowflake" else None,
             user_roles=dict(self.tenant_role_map),
             default_role=self.tenant_default_role,
             # A role table is scope even before it has been read: see TenantAccess.configured.
-            configured=self.tenant_role_table is not None,
+            configured=self.tenant_role_table is not None or self.tenant_scope == SCOPE_ON,
+            unscoped=self.tenant_scope == SCOPE_OFF,
         )
 
     @property
@@ -478,6 +503,7 @@ class Config:
             snowflake_schema=get_env("SNOWFLAKE_SCHEMA"),
             snowflake_private_key=get_env("SNOWFLAKE_PRIVATE_KEY"),
             snowflake_private_key_path=get_env("SNOWFLAKE_PRIVATE_KEY_PATH"),
+            tenant_scope=get_env("TENANT_SCOPE") or None,
             tenant_role_map=parse_role_map(get_env("TENANT_ROLE_MAP")),
             tenant_default_role=get_env("TENANT_DEFAULT_ROLE") or None,
             tenant_role_table=get_env("TENANT_ROLE_TABLE") or None,

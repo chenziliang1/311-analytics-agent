@@ -6,16 +6,46 @@ Who runs as which role. Fictional roles throughout.
 
 import pytest
 
-from agent_app.tenant_access import TenantAccess, check_role_name, parse_role_map
+from agent_app.tenant_access import NOT_CONFIGURED, TenantAccess, check_role_name, parse_role_map, parse_scope
 
 
-def test_nothing_configured_switches_nothing():
-    """A deployment serving internal staff only: everyone is the connection's role."""
-    access = TenantAccess(internal_role="SHOP_RO")
+def test_scope_switched_off_switches_nothing():
+    """A deployment serving internal staff only, and saying so: everyone is the connection's role."""
+    access = TenantAccess(internal_role="SHOP_RO", unscoped=True)
     assert not access.enabled
     for user in ("ada", "", None, "anonymous"):
         decision = access.role_for(user)
         assert (decision.role, decision.switch, decision.refused) == (None, False, None)
+
+
+def test_nothing_configured_refuses_everyone():
+    """
+    Fail closed: no map and no word that there should be none is what a lost
+    configuration looks like, so it must not be what serving everyone looks like.
+    """
+    access = TenantAccess(internal_role="SHOP_RO")
+    assert not access.enabled and not access.unscoped
+    for user in ("ada", "", None, "anonymous"):
+        decision = access.role_for(user)
+        assert (decision.role, decision.switch, decision.refused) == (None, False, NOT_CONFIGURED)
+    assert "TENANT_SCOPE=off" in NOT_CONFIGURED
+
+
+def test_scope_on_with_nobody_mapped_refuses_each_user_by_name():
+    access = TenantAccess(internal_role="SHOP_RO", configured=True)
+    assert access.enabled and "'ada'" in access.role_for("ada").refused
+
+
+@pytest.mark.parametrize("text, scope", [(None, None), ("", None), ("  ", None), ("on", "on"), (" OFF ", "off")])
+def test_parse_scope(text, scope):
+    assert parse_scope(text) == scope
+
+
+@pytest.mark.parametrize("text", ["true", "0", "disabled", "on,off"])
+def test_parse_scope_rejects_anything_but_on_and_off(text):
+    """A switch this consequential is not guessed at: "false" must not read as either."""
+    with pytest.raises(ValueError, match="TENANT_SCOPE"):
+        parse_scope(text)
 
 
 def test_mapped_user_runs_as_their_role():
@@ -114,10 +144,11 @@ class TestRoleDirectory:
         clock["t"] = 301
         assert access.role_for("ada").role == "SHOP_PLANT_NORTH"
 
-    def test_an_unconfigured_empty_map_is_still_no_scope(self):
-        """A deployment with no map, table or default serves internal staff only."""
+    def test_an_unconfigured_empty_map_is_not_scope_and_not_permission(self):
+        """An empty map nobody declared is nothing configured: no scope to apply, and nobody runs."""
         d, _, _, _ = self.directory([[]])
-        assert not TenantAccess(internal_role="SHOP_RO", user_roles=d).enabled
+        access = TenantAccess(internal_role="SHOP_RO", user_roles=d)
+        assert not access.enabled and access.role_for("ada").refused
 
     def test_a_bad_role_name_in_the_table_fails_the_read(self):
         rows = [[("ada", "SHOP RO; DROP")]]

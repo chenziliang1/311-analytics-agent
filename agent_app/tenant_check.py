@@ -17,7 +17,7 @@ nothing about how the agent scopes a query.
 import dataclasses
 
 from . import sql_utils
-from .tenant_access import TenantAccess
+from .tenant_access import NOT_CONFIGURED, TenantAccess
 
 TENANTS = "SELECT COUNT(DISTINCT tenant_id) AS n FROM service_requests"
 
@@ -46,6 +46,9 @@ class RoleCheck:
 class TenantRoleReport:
     #: Per-user scope is configured at all; when not, nothing was asked.
     enabled: bool
+    #: Scope is off because the deployment says so (TENANT_SCOPE=off), as
+    #: opposed to not configured, which refuses every query.
+    unscoped: bool = False
     #: Distinct tenants the service role sees, None when it could not be asked.
     service_tenants: int | None = None
     #: Why the service role's own count failed; then no role was asked.
@@ -76,8 +79,10 @@ def check_tenant_roles(engine, access: TenantAccess) -> TenantRoleReport:
     Each role is asked the way :func:`~agent_app.mcp_server.warehouse.run_as_for`
     would run a user's query: switched to, and back to the internal role after.
     """
+    if access.unscoped:
+        return TenantRoleReport(enabled=False, unscoped=True)
     if not access.enabled:
-        return TenantRoleReport(enabled=False)
+        return TenantRoleReport(enabled=False, error=NOT_CONFIGURED)
     logins: dict[str, list[str]] = {}
     for login, role in dict(access.user_roles).items():
         logins.setdefault(role, []).append(login)
@@ -106,8 +111,10 @@ def check_tenant_roles(engine, access: TenantAccess) -> TenantRoleReport:
 
 
 def render(report: TenantRoleReport, internal_role: str | None = None) -> str:
+    if report.unscoped:
+        return "Tenant scoping is off (TENANT_SCOPE=off): every user runs as the service role. Nothing to check."
     if not report.enabled:
-        return "Tenant scoping is off (no TENANT_ROLE_MAP, TENANT_DEFAULT_ROLE or TENANT_ROLE_TABLE): nothing to check."
+        return f"FAIL  every query is refused: {report.error}"
     if report.service_tenants is None:
         return f"FAIL  {report.error}"
     who = internal_role or "the connection's own"

@@ -95,10 +95,40 @@ class TestConfig:
         assert config.eval_judge_provider == "bedrock"
         assert config.judge_is_self_graded
 
-    def test_tenant_access_off_by_default(self):
+    def test_tenant_access_with_nothing_set_refuses(self):
+        """Not set is not off: a Config that lost its environment must not serve everyone."""
         access = Config(warehouse="snowflake", snowflake_role="SHOP_RO").tenant_access
-        assert not access.enabled and access.internal_role == "SHOP_RO"
+        assert not access.enabled and not access.unscoped and access.internal_role == "SHOP_RO"
+        assert access.role_for("ada").refused
         assert Config().tenant_access.internal_role is None  # postgres: no role in the connection
+
+    def test_tenant_scope_off_is_everyone_internal(self):
+        access = Config(warehouse="snowflake", snowflake_role="SHOP_RO", tenant_scope=" Off ").tenant_access
+        assert access.unscoped and not access.enabled
+        assert access.role_for("ada") == access.role_for(None)
+        assert access.role_for("ada").refused is None and not access.role_for("ada").switch
+
+    def test_tenant_scope_on_with_no_map_refuses_everyone(self):
+        access = Config(warehouse="snowflake", snowflake_role="SHOP_RO", tenant_scope="on").tenant_access
+        assert access.enabled and not access.unscoped and access.role_for("ada").refused
+
+    @pytest.mark.parametrize(
+        "mapping, named",
+        [
+            (dict(tenant_role_map={"ada": "SHOP_PLANT_NORTH"}), "TENANT_ROLE_MAP"),
+            (dict(tenant_default_role="SHOP_GUEST"), "TENANT_DEFAULT_ROLE"),
+            (dict(tenant_role_table="AUDIT.USER_ROLE_ACCESS"), "TENANT_ROLE_TABLE"),
+        ],
+    )
+    def test_tenant_scope_off_beside_a_map_is_an_error(self, mapping, named):
+        """A map that is set and ignored looks, to whoever set it, like scope that is on."""
+        with pytest.raises(ValueError, match=f"TENANT_SCOPE is off but {named}"):
+            Config(tenant_scope="off", **mapping)
+
+    def test_tenant_scope_must_be_on_or_off(self):
+        with pytest.raises(ValueError, match="TENANT_SCOPE"):
+            Config(tenant_scope="false")
+        assert Config(tenant_scope="").tenant_scope is None
 
     def test_tenant_access_from_the_map(self):
         config = Config(
@@ -146,11 +176,34 @@ class TestConfig:
         assert Config.new_from_env_var().switch_table is None
 
     def test_tenant_map_is_read_from_the_environment(self, monkeypatch):
+        monkeypatch.setenv("TENANT_SCOPE", "on")
         monkeypatch.setenv("TENANT_ROLE_MAP", "ada=SHOP_PLANT_NORTH, bo=SHOP_RO")
         monkeypatch.setenv("TENANT_DEFAULT_ROLE", "")
         config = Config.new_from_env_var()
+        assert config.tenant_scope == "on"
         assert config.tenant_role_map == {"ada": "SHOP_PLANT_NORTH", "bo": "SHOP_RO"}
         assert config.tenant_default_role is None
+
+    def test_a_map_in_the_environment_beside_the_committed_off_does_not_start(self, monkeypatch):
+        """The committed default is "off"; adding a map without turning scope on is caught, not ignored."""
+        monkeypatch.setenv("TENANT_SCOPE", "off")
+        monkeypatch.setenv("TENANT_ROLE_MAP", "ada=SHOP_PLANT_NORTH")
+        with pytest.raises(ValueError, match="TENANT_SCOPE is off but TENANT_ROLE_MAP"):
+            Config.new_from_env_var()
+
+    def test_the_committed_defaults_say_scope_is_off(self):
+        """
+        The deployed runtime has no map; without this line in .env.defaults it
+        would refuse every query. Parsed from the file, not the environment,
+        which a developer's .env may override.
+        """
+        from dotenv import dotenv_values
+
+        from agent_app.paths import path_enum
+
+        values = dotenv_values(path_enum.path_env_defaults)
+        assert values["TENANT_SCOPE"] == "off"
+        assert not (values["TENANT_ROLE_MAP"] or values["TENANT_DEFAULT_ROLE"] or values["TENANT_ROLE_TABLE"])
 
     def test_unknown_sql_writer_provider(self):
         with pytest.raises(ValueError, match="SQL_WRITER_PROVIDER"):

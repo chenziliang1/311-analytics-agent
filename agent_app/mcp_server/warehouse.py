@@ -45,7 +45,8 @@ class WarehouseDeps:
     max_rows: int = 5000
     timeout_seconds: int = 45
     #: Which warehouse role each signed-in user's queries run as. The default
-    #: switches nothing: every query runs as the connection's own role.
+    #: is nothing configured, which refuses every query: running as the
+    #: connection's own role has to be said (``TenantAccess(unscoped=True)``).
     tenant_access: TenantAccess = dataclasses.field(
         default_factory=lambda: TenantAccess(internal_role=None)
     )

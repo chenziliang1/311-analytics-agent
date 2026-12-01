@@ -22,6 +22,7 @@ from agent_app.mcp_server.visualize import build_chart
 from agent_app.mcp_server.warehouse import WarehouseDeps, answer
 from agent_app.semantic_layer.api import load_registry
 from agent_app.sql_utils import new_sqlite_engine
+from agent_app.tenant_access import TenantAccess
 
 LAYER = {
     "metrics/defect_rate.yml": """
@@ -117,6 +118,9 @@ def make_deps(engine, registry, writer, audit_log):
         writer=writer,
         audit=audit_log.append,
         dialect="sqlite",
+        # A shop of internal analysts, and it has to say so: with nothing
+        # configured every query is refused (TestTenantScope).
+        tenant_access=TenantAccess(internal_role=None, unscoped=True),
     )
 
 
@@ -691,6 +695,21 @@ class TestTenantScope:
         assert out.status == "ok" and out.rows == [[3]]
         assert fetches == [("SHOP_PLANT_NORTH", "SHOP_RO")]
         assert log[0]["query_role"] == "SHOP_PLANT_NORTH"
+
+    def test_with_nothing_configured_every_query_is_refused_before_the_writer(self, engine, registry, fetches):
+        """A deployment whose scope settings went missing is not one that serves everyone."""
+        writer, log = ScriptedWriter(sql("SELECT COUNT(*) AS n FROM widget")), []
+        deps = dataclasses.replace(make_deps(engine, registry, writer, log), tenant_access=WarehouseDeps.__dataclass_fields__["tenant_access"].default_factory())
+        out = answer(deps, "how many widgets", user_id="ada")
+        assert out.status == "blocked" and "tenant scope is not configured" in out.warning
+        assert fetches == [] and writer.requests == []
+        assert log[0]["status"] == "blocked"
+
+    def test_scope_switched_off_runs_everyone_as_the_connection(self, engine, registry, fetches):
+        deps = self.scoped_deps(engine, registry, ScriptedWriter(sql("SELECT COUNT(*) AS n FROM widget")), [],
+                                unscoped=True)
+        assert answer(deps, "how many widgets", user_id="ada").status == "ok"
+        assert fetches == [(None, None)]
 
     def test_an_internal_user_switches_nothing(self, engine, registry, fetches):
         deps = self.scoped_deps(engine, registry, ScriptedWriter(sql("SELECT COUNT(*) AS n FROM widget")), [],

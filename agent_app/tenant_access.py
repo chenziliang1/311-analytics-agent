@@ -11,9 +11,15 @@ to that tenant, and this is the one place that mapping is decided.
 
 Fail closed. Once a map is configured, a user it does not name gets the
 default role, and with no default their queries are refused -- never the
-service connection's own, all-seeing role. With nothing configured, every
-user is an internal analyst and queries run as the connection's role, as
-before: a deployment that serves internal staff only has no mapping to keep.
+service connection's own, all-seeing role.
+
+Running every user as the connection's role is something a deployment has to
+say (``TENANT_SCOPE=off``): one that serves internal staff only has no mapping
+to keep. It is never what is left over when nothing is configured. A map that
+went missing and a deployment that never had one look the same from here, and
+if "no map" meant "everyone is internal", losing the configuration would turn
+tenant scope off without a word. With neither the switch nor a map, every
+query is refused.
 """
 
 import dataclasses
@@ -42,6 +48,20 @@ def check_table_name(name: str, what: str = "table") -> str:
     if not TABLE_NAME.fullmatch(name or ""):
         raise ValueError(f"{what} {name!r} is not a plain table name (schema.table)")
     return name
+
+
+#: TENANT_SCOPE: scope every user by the map, or say that nobody is scoped.
+SCOPE_ON, SCOPE_OFF = "on", "off"
+
+
+def parse_scope(text: str | None) -> str | None:
+    """``"on"``, ``"off"``, or None when the switch is not set at all."""
+    value = (text or "").strip().lower()
+    if not value:
+        return None
+    if value not in (SCOPE_ON, SCOPE_OFF):
+        raise ValueError(f"TENANT_SCOPE {text!r} is neither {SCOPE_ON!r} nor {SCOPE_OFF!r}")
+    return value
 
 
 def parse_role_map(text: str | None) -> dict[str, str]:
@@ -123,6 +143,15 @@ class RoleDirectory(T.Mapping[str, str]):
         self._read_at = None
 
 
+#: The refusal when a deployment has neither said who its users are scoped as
+#: nor that they are not scoped.
+NOT_CONFIGURED = (
+    "tenant scope is not configured for this deployment: set TENANT_SCOPE=off if every "
+    "user is an internal analyst, or map users to warehouse roles (TENANT_ROLE_MAP, "
+    "TENANT_ROLE_TABLE, TENANT_DEFAULT_ROLE)"
+)
+
+
 @dataclasses.dataclass(frozen=True)
 class TenantAccess:
     #: The service connection's own role: cross-tenant, and what the audit log
@@ -140,6 +169,10 @@ class TenantAccess:
     #: directory is built to survive would hand every user the service
     #: connection's cross-tenant role.
     configured: bool = False
+    #: The deployment says every user is an internal analyst (TENANT_SCOPE=off):
+    #: queries run as the connection's own role. Stated, never inferred from
+    #: an absent map, and never set together with one.
+    unscoped: bool = False
 
     @property
     def enabled(self) -> bool:
@@ -148,8 +181,10 @@ class TenantAccess:
 
     def role_for(self, user_id: str | None) -> "RoleDecision":
         """The role ``user_id``'s queries run as, or the refusal."""
-        if not self.enabled:
+        if self.unscoped:
             return RoleDecision(role=None, switch=False)
+        if not self.enabled:
+            return RoleDecision(role=None, switch=False, refused=NOT_CONFIGURED)
         role = self.user_roles.get(user_id or "", self.default_role)
         if role is None:
             return RoleDecision(

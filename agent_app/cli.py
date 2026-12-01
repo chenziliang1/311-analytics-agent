@@ -197,8 +197,10 @@ class Cli:
 
         Fails on a role the service user cannot take, a role that sees no
         tenant (the row access policy has nothing for it), and any role but
-        the service role's own that sees every tenant. With scoping off, the
-        deployed default, it checks nothing and exits 0. Read-only.
+        the service role's own that sees every tenant. With scoping off
+        (TENANT_SCOPE=off, the deployed default) it checks nothing and exits
+        0; with nothing configured at all it fails, since every query would
+        be refused. Read-only.
         """
         from agent_app.api import one
         from agent_app.tenant_check import check_tenant_roles, render
