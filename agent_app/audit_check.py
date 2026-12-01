@@ -67,9 +67,15 @@ class AuditRoleReport:
 
 
 def _message(error: Exception) -> str:
-    """The warehouse's own sentence, without the statement SQLAlchemy appends."""
-    text = str(getattr(error, "orig", None) or error)
-    return " ".join(text.split("\n")[0].split())[:200]
+    """
+    The warehouse's own words, without the statement SQLAlchemy appends.
+
+    All of its lines: Snowflake puts the code and the kind of error on the
+    first, and the sentence that tells a refusal from a broken statement on
+    the second.
+    """
+    text = str(getattr(error, "orig", None) or error).split("\n[SQL:")[0]
+    return " ".join(text.split())[:200]
 
 
 def is_refusal(message: str) -> bool:
