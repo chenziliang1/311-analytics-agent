@@ -17,6 +17,28 @@ from ..sql_utils import execute_sql_query
 if T.TYPE_CHECKING:  # pragma: no cover
     from .one_00_main import One
 
+#: The Snowflake schema QUERY_LOG and FEEDBACK live in.
+AUDIT_SCHEMA = "CITYPULSE_AUDIT"
+
+
+def secondary_roles_off(dbapi_connection, connection_record=None) -> None:
+    """
+    Leave a new Snowflake session with its primary role's privileges only.
+
+    A user whose DEFAULT_SECONDARY_ROLES was never set gets ``('ALL')``
+    (Snowflake's 2024_08 bundle): every role granted to the user counts on
+    every statement, whichever role the connection named. Then a role that
+    holds only SELECT can still write wherever another of the user's roles
+    can, and splitting privileges across roles splits nothing. A failure
+    here fails the connection: a session that may hold more than its role
+    runs no query.
+    """
+    cursor = dbapi_connection.cursor()
+    try:
+        cursor.execute("USE SECONDARY ROLES NONE")
+    finally:
+        cursor.close()
+
 
 class DbMixin:
     """Mixin providing database connection and query execution capabilities."""
@@ -72,20 +94,27 @@ class DbMixin:
 
         return engine
 
-    def _snowflake_private_key(self: "One") -> bytes:
-        """The key-pair private key as DER bytes, from PEM text or a file."""
+    def _snowflake_private_key(self: "One", audit: bool = False) -> bytes:
+        """
+        The key-pair private key as DER bytes, from PEM text or a file.
+
+        :param audit: The audit user's key (SNOWFLAKE_AUDIT_PRIVATE_KEY*)
+            rather than the query user's.
+        """
         from cryptography.hazmat.primitives import serialization
 
-        pem = self.config.snowflake_private_key
+        c = self.config
+        pem = c.snowflake_audit_private_key if audit else c.snowflake_private_key
+        path = c.snowflake_audit_private_key_path if audit else c.snowflake_private_key_path
         if pem:
             # Secrets and environment variables flatten newlines; restore them.
             data = pem.replace("\\n", "\n").encode("utf-8")
-        elif self.config.snowflake_private_key_path:
-            data = Path(self.config.snowflake_private_key_path).expanduser().read_bytes()
+        elif path:
+            data = Path(path).expanduser().read_bytes()
         else:
+            name = "SNOWFLAKE_AUDIT_PRIVATE_KEY" if audit else "SNOWFLAKE_PRIVATE_KEY"
             raise ValueError(
-                "WAREHOUSE is snowflake but neither SNOWFLAKE_PRIVATE_KEY nor "
-                "SNOWFLAKE_PRIVATE_KEY_PATH is set."
+                f"WAREHOUSE is snowflake but neither {name} nor {name}_PATH is set."
             )
         key = serialization.load_pem_private_key(data, password=None)
         return key.private_bytes(
@@ -94,7 +123,7 @@ class DbMixin:
             serialization.NoEncryption(),
         )
 
-    def _new_snowflake_engine(self: "One") -> sa.Engine:
+    def _new_snowflake_engine(self: "One", audit: bool = False) -> sa.Engine:
         """
         The Snowflake warehouse, as the read-only service user.
 
@@ -102,25 +131,35 @@ class DbMixin:
         prompts for MFA. The 45s statement timeout is set per session, under
         the warehouse's own 60s cap, so a slow query comes back as a
         timeout the agent can explain rather than a hung turn.
+
+        :param audit: Connect as the audit writer instead (SNOWFLAKE_AUDIT_ROLE,
+            and SNOWFLAKE_AUDIT_USER with its key when one is named), in the
+            audit schema: that role has no USAGE on the data's.
         """
         c = self.config
+        separate_user = audit and bool(c.snowflake_audit_private_key or c.snowflake_audit_private_key_path)
         url = sa.URL.create(
             drivername="snowflake",
-            username=c.snowflake_user,
+            username=(c.snowflake_audit_user if separate_user else c.snowflake_user),
             host=c.snowflake_account,
-            database=f"{c.snowflake_database}/{c.snowflake_schema}",
-            query={"warehouse": c.snowflake_warehouse, "role": c.snowflake_role},
+            database=f"{c.snowflake_database}/{AUDIT_SCHEMA if audit else c.snowflake_schema}",
+            query={
+                "warehouse": c.snowflake_warehouse,
+                "role": c.snowflake_audit_role if audit else c.snowflake_role,
+            },
         )
-        return sa.create_engine(
+        engine = sa.create_engine(
             url,
             connect_args={
-                "private_key": self._snowflake_private_key(),
+                "private_key": self._snowflake_private_key(audit=separate_user),
                 "session_parameters": {
                     "STATEMENT_TIMEOUT_IN_SECONDS": 45,
                     "QUERY_TAG": "citypulse-311-lens",
                 },
             },
         )
+        sa.event.listen(engine, "connect", secondary_roles_off)
+        return engine
 
     @property
     def warehouse_schema(self: "One") -> str:
@@ -163,6 +202,20 @@ class DbMixin:
         if self.config.warehouse == "snowflake":
             return self._new_snowflake_engine()
         return self._new_postgres_engine(schema_name=self.config.schema_name)
+
+    @cached_property
+    def audit_engine(self: "One") -> sa.Engine:
+        """
+        The engine QUERY_LOG and FEEDBACK rows are written through.
+
+        With SNOWFLAKE_AUDIT_ROLE set, a connection of its own as that role,
+        so the role a user's query runs as needs no INSERT on anything.
+        Without it, the query engine: the writes run as SNOWFLAKE_ROLE, as
+        they did before the role existed.
+        """
+        if self.config.warehouse == "snowflake" and self.config.snowflake_audit_role:
+            return self._new_snowflake_engine(audit=True)
+        return self.engine
 
     @cached_property
     def database_schema_str(self: "One") -> str:
