@@ -45,6 +45,28 @@ def _as_word_list(value: T.Any) -> list[str]:
     return [str(word).strip() for word in value if str(word).strip()]
 
 
+def _model_key_refusal(key: str) -> str | None:
+    """
+    Why the model API turns this key down, or None when it takes it.
+
+    One request that lists models, which spends nothing. Not reaching the API
+    counts as turned down: a key nobody could try is not one to put where
+    every answer depends on it.
+    """
+    import httpx
+
+    try:
+        response = httpx.get(
+            "https://api.anthropic.com/v1/models",
+            params={"limit": 1},
+            headers={"x-api-key": key, "anthropic-version": "2023-06-01"},
+            timeout=20,
+        )
+    except httpx.HTTPError as e:
+        return f"the API could not be reached: {type(e).__name__}"
+    return None if response.status_code == 200 else f"HTTP {response.status_code}"
+
+
 class Cli:
     """
     Application commands. One public method is one subcommand.
@@ -507,7 +529,12 @@ class Cli:
             print("\nDraft a golden case from one: agent-app feedback --draft <id>")
         raise SystemExit(0)
 
-    def push_secrets(self, llm_secret: str = "citypulse/llm", db_secret: str = "citypulse/db") -> None:
+    def push_secrets(
+        self,
+        llm_secret: str = "citypulse/llm",
+        db_secret: str = "citypulse/db",
+        check: bool = True,
+    ) -> None:
         """
         Copy this machine's model key and database settings into the Secrets
         Manager entries the deployed runtimes read (created empty by CDK).
@@ -515,6 +542,13 @@ class Cli:
         Prints key names, never values. Run it after the first deploy and
         whenever a credential rotates; the runtimes pick the new value up on
         their next cold start.
+
+        Each entry is replaced whole, the model key included even when the
+        push is for a database setting. So the model key is tried first, and
+        one the API turns down pushes nothing.
+
+        :param check: ``--nocheck`` pushes without trying the model key, for
+            a machine that cannot reach the API.
         """
         import json
 
@@ -556,6 +590,13 @@ class Cli:
         missing = [k for p in payloads.values() for k, v in p.items() if not v]
         if missing:
             print(f"Not set on this machine: {', '.join(missing)}. Nothing was pushed.")
+            raise SystemExit(1)
+        refusal = _model_key_refusal(c.anthropic_api_key) if check else None
+        if refusal:
+            print(
+                f"This machine's ANTHROPIC_API_KEY is not one the model API takes ({refusal}). "
+                f"Nothing was pushed: the deployed runtimes keep the key they have."
+            )
             raise SystemExit(1)
         client = one.boto_ses.client("secretsmanager")
         for secret_id, values in payloads.items():

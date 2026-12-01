@@ -93,6 +93,109 @@ class TestTestDbConn:
         assert exc.value.code == 1
 
 
+class TestPushSecrets:
+    """
+    The command replaces the key the deployed runtimes answer with. What is
+    pinned: a key the model API turns down replaces nothing.
+    """
+
+    @pytest.fixture
+    def pushed(self, monkeypatch):
+        import types
+
+        pushed = {}
+
+        class _Secrets:
+            def put_secret_value(self, SecretId, SecretString):
+                pushed[SecretId] = SecretString
+
+        config = types.SimpleNamespace(
+            db_host="db.example", db_port=5432, db_user="shop", db_pass="pw", db_name="shop",
+            warehouse="postgres", anthropic_api_key="key-under-test",
+        )
+        monkeypatch.setattr("agent_app.config.load_env_files", lambda: None)
+        monkeypatch.setattr("agent_app.one.api.one.config", config, raising=False)
+        monkeypatch.setattr(
+            "agent_app.one.api.one.boto_ses",
+            types.SimpleNamespace(client=lambda name: _Secrets()),
+            raising=False,
+        )
+        return pushed
+
+    def test_a_key_the_api_takes_is_pushed_with_the_database_settings(self, pushed, monkeypatch, capsys):
+        tried = []
+        monkeypatch.setattr(cli, "_model_key_refusal", lambda key: tried.append(key))
+        with pytest.raises(SystemExit) as exc:
+            cli.Cli().push_secrets()
+        assert exc.value.code == 0
+        assert tried == ["key-under-test"]
+        assert sorted(pushed) == ["citypulse/db", "citypulse/llm"]
+        out = capsys.readouterr().out
+        assert "ANTHROPIC_API_KEY" in out and "key-under-test" not in out
+
+    def test_a_key_the_api_turns_down_pushes_nothing(self, pushed, monkeypatch, capsys):
+        monkeypatch.setattr(cli, "_model_key_refusal", lambda key: "HTTP 401")
+        with pytest.raises(SystemExit) as exc:
+            cli.Cli().push_secrets()
+        assert exc.value.code == 1
+        # Neither entry: the database settings do not go without the key either.
+        assert pushed == {}
+        out = capsys.readouterr().out
+        assert "HTTP 401" in out and "Nothing was pushed" in out and "key-under-test" not in out
+
+    def test_nocheck_pushes_without_trying_the_key(self, pushed, monkeypatch):
+        def never(key):  # pragma: no cover - the test fails if this runs
+            raise AssertionError("the key was tried")
+
+        monkeypatch.setattr(cli, "_model_key_refusal", never)
+        with pytest.raises(SystemExit) as exc:
+            cli.Cli().push_secrets(check=False)
+        assert exc.value.code == 0 and len(pushed) == 2
+
+    def test_a_setting_that_is_missing_is_reported_before_the_key_is_tried(self, pushed, monkeypatch):
+        from agent_app.one.api import one
+
+        one.config.db_pass = None
+        monkeypatch.setattr(cli, "_model_key_refusal", lambda key: "HTTP 401")
+        with pytest.raises(SystemExit) as exc:
+            cli.Cli().push_secrets()
+        assert exc.value.code == 1 and pushed == {}
+
+
+class TestModelKeyRefusal:
+    def _answer(self, monkeypatch, status=None, error=None):
+        import httpx
+
+        seen = {}
+
+        def fake_get(url, params=None, headers=None, timeout=None):
+            seen.update(url=url, headers=headers)
+            if error is not None:
+                raise error
+            return httpx.Response(status)
+
+        monkeypatch.setattr(httpx, "get", fake_get)
+        return seen
+
+    def test_a_200_is_a_key_the_api_takes(self, monkeypatch):
+        seen = self._answer(monkeypatch, status=200)
+        assert cli._model_key_refusal("k") is None
+        # The models list: a request that spends nothing.
+        assert seen["url"].endswith("/v1/models") and seen["headers"]["x-api-key"] == "k"
+
+    @pytest.mark.parametrize("status", [401, 403, 500])
+    def test_any_other_status_is_a_refusal_that_names_it(self, monkeypatch, status):
+        self._answer(monkeypatch, status=status)
+        assert cli._model_key_refusal("k") == f"HTTP {status}"
+
+    def test_an_api_that_cannot_be_reached_is_a_refusal_too(self, monkeypatch):
+        import httpx
+
+        self._answer(monkeypatch, error=httpx.ConnectError("no route"))
+        refusal = cli._model_key_refusal("k")
+        assert "could not be reached" in refusal and "ConnectError" in refusal
+
+
 class _FakeConnection:
     def __init__(self, answer=None, error=None):
         self._answer = answer
