@@ -14,8 +14,16 @@ import sqlalchemy as sa
 from agent_app import cli
 from agent_app.audit_check import FAIL, MARKER, NOTE, PASS, _attempt, check_audit_role, is_refusal, render
 
-REFUSED = "SQL access control error: Insufficient privileges to operate on table '{}'"
-NO_SUCH = "SQL compilation error: Schema 'SHOP.DATA' does not exist or not authorized."
+# As Snowflake words them: the code and the kind of error on the first line,
+# the sentence that says which on the second.
+REFUSED = (
+    "003001 (42501): SQL access control error:\n"
+    "Insufficient privileges to operate on table '{}'. Your primary role SHOP_RO must have INSERT granted."
+)
+NO_SUCH = (
+    "002003 (02000): SQL compilation error:\n"
+    "Schema 'SHOP.DATA' does not exist or not authorized. Your primary role SHOP_AUDIT_WRITER must have USAGE."
+)
 
 
 class Engine:
@@ -108,7 +116,11 @@ def test_a_writer_that_cannot_write_fails_with_the_warehouse_message():
     audit = writer(errors={"FROM data.widget": NO_SUCH, "CITYPULSE_AUDIT.FEEDBACK": REFUSED.format("FEEDBACK")})
     report = check_audit_role(refusing_writes(), audit, "data.widget")
     assert not report.ok
-    assert "SHOP_AUDIT_WRITER cannot INSERT into FEEDBACK: SQL access control error" in render(report)
+    # Both of its lines: the second is the one that says what was refused.
+    assert (
+        "SHOP_AUDIT_WRITER cannot INSERT into FEEDBACK: 003001 (42501): SQL access control error: "
+        "Insufficient privileges to operate on table 'FEEDBACK'."
+    ) in render(report)
 
 
 def test_a_writer_that_can_read_the_data_fails():
@@ -164,7 +176,9 @@ def test_an_accepted_insert_leaves_no_row():
     assert _attempt(engine, statement, row) is None
     with engine.connect() as conn:
         assert conn.exec_driver_sql("SELECT COUNT(*) FROM CITYPULSE_AUDIT.QUERY_LOG").scalar() == 0
-    assert "no such table" in _attempt(engine, "SELECT 1 FROM missing_table")
+    message = _attempt(engine, "SELECT 1 FROM missing_table")
+    assert "no such table" in message and "missing_table" in message
+    assert "[SQL:" not in message and "\n" not in message
 
 
 class TestCommand:
