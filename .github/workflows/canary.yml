@@ -6,7 +6,8 @@
 # Needs the deploy role (OIDC) for the agent runtime and CloudWatch, and the
 # Snowflake key for the reference figures. The model calls are the deployed
 # agent's own. On failure the CanaryFailures metric trips the dashboard's
-# alarm, and an issue carries the report.
+# alarm, and an issue carries the report. A morning with no run at all trips
+# another, CanaryMissing, once 36 hours have gone by without a question.
 name: canary
 
 on:

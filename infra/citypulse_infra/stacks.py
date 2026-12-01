@@ -291,6 +291,21 @@ class ObservabilityStack(Stack):
                 treat_missing_data=cw.TreatMissingData.NOT_BREACHING,
             ),
             cw.Alarm(
+                self, "CanaryMissing",
+                # CanaryFailed counts wrong answers, and a canary that did not
+                # run has none. The one alarm here that takes no data as the
+                # bad news: the other metrics are only sent when something
+                # happens, this one every day. Six 6-hour periods and not one
+                # day: GitHub starts the schedule 5 to 13 hours late (November
+                # 2026: 30 runs, up to 29 hours and four empty periods apart),
+                # and a day's window would trip on a run that was only late.
+                alarm_description="No canary question in the last 36 hours: the daily workflow did not run, or stopped before it reported",
+                metric=_metric("CanaryQuestions", "canary", period=Duration.hours(6)),
+                threshold=1, evaluation_periods=6, datapoints_to_alarm=6,
+                comparison_operator=cw.ComparisonOperator.LESS_THAN_THRESHOLD,
+                treat_missing_data=cw.TreatMissingData.BREACHING,
+            ),
+            cw.Alarm(
                 self, "AuditWriteFailed",
                 # The answer has already gone out when the insert fails, so
                 # nothing else notices: a role that lost its INSERT, or a

@@ -184,9 +184,9 @@ def test_vercelignore_is_an_allow_list_without_secrets_or_the_seed():
     assert not allowed & {".env", "dataset", "infra", "tmp"}
 
 
-def test_dashboard_and_six_alarms(templates):
+def test_dashboard_and_seven_alarms(templates):
     templates["O"].resource_count_is("AWS::CloudWatch::Dashboard", 1)
-    templates["O"].resource_count_is("AWS::CloudWatch::Alarm", 6)
+    templates["O"].resource_count_is("AWS::CloudWatch::Alarm", 7)
     body = json.dumps(templates["O"].to_json())
     for widget in ("1. Warehouse queries", "2. Tool error rate", "3. Latency", "4. Tokens", "5. Cold starts", "6. Questions per day", "7. Canary"):
         assert widget in body
@@ -194,6 +194,17 @@ def test_dashboard_and_six_alarms(templates):
     templates["O"].has_resource_properties("AWS::CloudWatch::Alarm", Match.object_like({
         "MetricName": "CanaryFailures", "Threshold": 1, "ComparisonOperator": "GreaterThanOrEqualToThreshold",
     }))
+    # And the one about the canary not having asked at all: no data for 36
+    # hours is the alarm, where every other alarm reads no data as quiet.
+    templates["O"].has_resource_properties("AWS::CloudWatch::Alarm", Match.object_like({
+        "MetricName": "CanaryQuestions", "Threshold": 1, "ComparisonOperator": "LessThanThreshold",
+        "Period": 6 * 3600, "EvaluationPeriods": 6, "DatapointsToAlarm": 6, "TreatMissingData": "breaching",
+        "Dimensions": [{"Name": "Component", "Value": "canary"}],
+    }))
+    alarms = templates["O"].find_resources("AWS::CloudWatch::Alarm").values()
+    assert sorted(a["Properties"]["TreatMissingData"] for a in alarms) == ["breaching"] + ["notBreaching"] * 6
+    # Each of them tells the topic.
+    assert all(len(a["Properties"]["AlarmActions"]) == 1 for a in alarms)
     # One audit row that could not be written is one too many to stay quiet about.
     templates["O"].has_resource_properties("AWS::CloudWatch::Alarm", Match.object_like({
         "MetricName": "AuditWriteFailures", "Threshold": 1, "ComparisonOperator": "GreaterThanOrEqualToThreshold",
