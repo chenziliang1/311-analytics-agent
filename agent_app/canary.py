@@ -165,8 +165,14 @@ def summary(results: T.Sequence[CanaryResult], target: str) -> dict:
     }
 
 
+#: The login the deployed agent is asked as. Where that deployment scopes its
+#: users, it names this login in TENANT_INTERNAL_USERS: the figures the
+#: answers are checked against count every tenant.
+CANARY_USER = "canary"
+
+
 def remote_ask(client, runtime_arn: str) -> Ask:  # pragma: no cover - calls the deployed agent
-    """Each question in its own chat, as the production agent, as the user "canary"."""
+    """Each question in its own chat, as the production agent, as the user CANARY_USER."""
     from .chat import invoke_remote_turn
 
     def ask(question: str) -> tuple[str, float]:
@@ -175,7 +181,7 @@ def remote_ask(client, runtime_arn: str) -> Ask:  # pragma: no cover - calls the
             "messages": [{"id": "u1", "role": "user", "parts": [{"type": "text", "text": question}]}],
         }
         started = time.monotonic()
-        result = invoke_remote_turn(client, runtime_arn, body, user="canary")
+        result = invoke_remote_turn(client, runtime_arn, body, user=CANARY_USER)
         # The answer as the user sees it: a `[RESULT:id]` line is that
         # result's table, carried alongside the text (results.py).
         return expand_result_refs(result.answer, result.tables), time.monotonic() - started
@@ -184,7 +190,7 @@ def remote_ask(client, runtime_arn: str) -> Ask:  # pragma: no cover - calls the
 
 
 def local_ask() -> Ask:  # pragma: no cover - drives the local agent
-    """The same agent code in this process, for a canary without a deployment."""
+    """The same agent code in this process, for a canary without a deployment. Asks as the eval's login."""
     from .eval.live import app_chat
 
     chat = app_chat()

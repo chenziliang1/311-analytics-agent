@@ -754,6 +754,44 @@ class TestTenantScope:
         # Nobody runs as the login role: unnamed is refused, as it always was.
         assert answer(deps, "how many widgets", user_id="cy").status == "blocked" and len(fetches) == 2
 
+    def test_with_a_connection_of_their_own_an_analysts_query_runs_on_it_and_nobody_elses_does(
+        self, engine, registry, monkeypatch
+    ):
+        """The login user does not hold the role: the analyst's query goes to the user that does."""
+        from agent_app.mcp_server import warehouse
+        from agent_app.sql_utils import QueryRows
+        from agent_app.tenant_access import TenantAccess
+
+        ran, log = [], []
+
+        def fake(on, sql, max_rows, timeout_seconds=None, role=None, restore_role=None):
+            ran.append(("analysts" if on is analysts else "login" if on is engine else on, role, restore_role))
+            return QueryRows(["n"], [[3]], False)
+
+        monkeypatch.setattr(warehouse, "fetch_rows", fake)
+        monkeypatch.setattr(warehouse, "role_statements", lambda dialect, role, restore_role: ([], []))
+        analysts = object()
+        count = sql("SELECT COUNT(*) AS n FROM widget")
+        deps = dataclasses.replace(
+            make_deps(engine, registry, ScriptedWriter(count, count, count), log),
+            tenant_access=TenantAccess(
+                internal_role="SHOP_ANALYST", login_role="SHOP_LOGIN", internal_connection=True,
+                internal_users=frozenset({"bo"}), user_roles={"ada": "SHOP_PLANT_NORTH"},
+            ),
+            internal_engine=analysts,
+        )
+        assert answer(deps, "how many widgets", user_id="bo").status == "ok"
+        assert ran == [("analysts", "SHOP_ANALYST", "SHOP_ANALYST")] and log[0]["query_role"] == "SHOP_ANALYST"
+        # A customer's query stays on the login connection, and goes back to the login role.
+        assert answer(deps, "how many widgets", user_id="ada").status == "ok"
+        assert ran[-1] == ("login", "SHOP_PLANT_NORTH", "SHOP_LOGIN")
+        # Unnamed: refused, on either connection.
+        assert answer(deps, "how many widgets", user_id="cy").status == "blocked" and len(ran) == 2
+        # The deployment says the analysts have a connection and has none to give: refused, not
+        # tried on the login connection, where the role would be refused or, worse, taken.
+        out = answer(dataclasses.replace(deps, internal_engine=None), "how many widgets", user_id="bo")
+        assert out.status == "blocked" and "analysts' connection is not set up" in out.warning and len(ran) == 2
+
     def test_a_user_mapped_to_the_service_role_is_refused_not_run_unscoped(self, engine, registry, fetches):
         """The misconfiguration this guards: one row naming the role that sees every tenant."""
         writer, log = ScriptedWriter(sql("SELECT COUNT(*) AS n FROM widget")), []

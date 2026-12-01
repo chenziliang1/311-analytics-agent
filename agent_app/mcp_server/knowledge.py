@@ -12,10 +12,9 @@ their role may not read does not exist for them.
 
 from ..knowledge import KnowledgeBase, Source, entity_document
 from ..sql_guard import transpile_sql
-from ..sql_utils import fetch_rows
 from ..semantic_layer.api import EntitySource
 from .models import SourceIndexOutput, SourceOutput
-from .warehouse import WarehouseDeps, run_as_for
+from .warehouse import WarehouseDeps, read, run_as_for
 
 #: An entity listing is index material, not an answer: enough for every
 #: customer and still bounded.
@@ -25,7 +24,7 @@ LIST_ROWS = 1000
 def _run(deps: WarehouseDeps, sql: str, run_as: dict, params: dict | None = None, max_rows: int = LIST_ROWS):
     target = deps.target_dialect or deps.dialect
     sql = transpile_sql(sql, target, source=deps.dialect) if target != deps.dialect else sql
-    return fetch_rows(deps.engine, sql, max_rows, deps.timeout_seconds, params=params, **run_as)
+    return read(deps, sql, max_rows, run_as, params=params)
 
 
 def source_index(deps: WarehouseDeps, user_id: str = "") -> SourceIndexOutput:

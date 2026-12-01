@@ -21,6 +21,7 @@ from agent_app.tenant_check import (
     SEES_NO_TENANT,
     RoleVerifier,
     UnscopedCheck,
+    asker_refusal,
     check_tenant_roles,
     render,
 )
@@ -32,24 +33,28 @@ def fetches(monkeypatch):
     Answer the tenant count per role from ``seen``: a number, or an error
     message for a role that cannot be taken. ``None`` is the service role.
     A pair is (rows of the tenant table, tenants among the requests) where
-    the two differ.
+    the two differ. ``on`` answers for one engine apart from the rest, where
+    a test has two connections: a name standing in for the engine, to its own
+    ``seen``.
     """
     from agent_app import sql_utils
     from agent_app.sql_utils import QueryRows
 
     seen = {None: 3}
-    calls = []
+    on = {}
+    calls, engines = [], []
 
     def fake(engine, sql, max_rows, timeout_seconds=None, role=None, restore_role=None, params=None):
         calls.append((role, restore_role))
-        answer = seen[role]
+        engines.append(engine)
+        answer = on.get(engine, seen)[role]
         if isinstance(answer, str):
             return QueryRows([], [], False, error=answer)
         tenants, in_requests = answer if isinstance(answer, tuple) else (answer, answer)
         return QueryRows(["tenant_rows", "in_requests"], [[tenants, in_requests]], False)
 
     monkeypatch.setattr(sql_utils, "fetch_rows", fake)
-    return types.SimpleNamespace(seen=seen, calls=calls)
+    return types.SimpleNamespace(seen=seen, on=on, calls=calls, engines=engines)
 
 
 def outcomes(report):
@@ -185,10 +190,34 @@ def test_a_failed_service_count_fails_the_check_without_asking_any_role(fetches)
     assert fetches.calls == [(None, None)]
 
 
-def test_with_scoping_off_nothing_is_asked(fetches):
+def test_with_scoping_off_the_connection_is_asked_whether_it_sees_a_tenant(fetches):
+    """No role to ask, and one thing left that can be wrong: the question the server asks before a query."""
     report = check_tenant_roles(None, TenantAccess(internal_role="SHOP_RO", unscoped=True))
-    assert report.ok and not report.enabled and fetches.calls == []
-    assert "scoping is off (TENANT_SCOPE=off)" in render(report)
+    assert report.ok and not report.enabled and fetches.calls == [(None, None)]
+    text = render(report, "SHOP_RO")
+    assert "scoping is off (TENANT_SCOPE=off)" in text and "(SHOP_RO), which sees 3 tenants" in text
+
+
+@pytest.mark.parametrize("seen, ok", [(0, False), ((0, 0), False), ((0, 2), True), (1, True)])
+def test_scoping_off_on_a_connection_that_sees_no_tenant_is_a_failure(fetches, seen, ok):
+    """"off" on a login role that sees nothing: every answer would be "no rows", and the check said "nothing to check"."""
+    fetches.seen[None] = seen
+    report = check_tenant_roles(None, TenantAccess(internal_role="SHOP_LOGIN", unscoped=True))
+    assert report.ok is ok and report.unscoped_sees_no_tenant is not ok
+    assert (SEES_NO_TENANT in render(report, "SHOP_LOGIN")) is not ok
+
+
+def test_scoping_off_and_a_count_that_failed_is_a_failure_with_the_message(fetches):
+    fetches.seen[None] = "warehouse is suspended"
+    report = check_tenant_roles(None, TenantAccess(internal_role="SHOP_RO", unscoped=True))
+    assert not report.ok and "the connection's own count failed: warehouse is suspended" in render(report)
+
+
+def test_scoping_off_with_no_role_in_the_connection_asks_nothing(fetches):
+    """PostgreSQL: no role, no policy, nothing "sees no tenant" could mean."""
+    fetches.seen[None] = 0
+    report = check_tenant_roles(None, TenantAccess(internal_role=None, unscoped=True))
+    assert report.ok and fetches.calls == [] and render(report).endswith("Nothing to check.")
 
 
 def test_nothing_configured_is_a_failure_not_scoping_off(fetches):
@@ -241,6 +270,120 @@ class TestLoginRole:
         assert v("SHOP_PLANT_NORTH") is None
         assert fetches.calls == [("SHOP_ANALYST", "SHOP_LOGIN"), ("SHOP_PLANT_NORTH", "SHOP_LOGIN")]
         assert "SHOP_ADMIN sees every tenant" in v("SHOP_ADMIN")
+
+
+class TestAnalystConnection:
+    """The analysts' role belongs to a second user: counted on its connection, out of the login connection's reach."""
+
+    ACCESS = dict(
+        internal_role="SHOP_ANALYST",
+        login_role="SHOP_LOGIN",
+        internal_connection=True,
+        user_roles={"ada": "SHOP_PLANT_NORTH"},
+    )
+    REFUSED = "Requested role 'SHOP_ANALYST' is not assigned to the executing user"
+
+    def test_every_tenant_is_counted_on_the_analysts_connection_and_the_login_one_is_refused_the_role(self, fetches):
+        fetches.on["analysts"] = {None: 3}
+        fetches.seen.update({None: 0, "SHOP_ANALYST": self.REFUSED, "SHOP_PLANT_NORTH": 1})
+        report = check_tenant_roles("login", TenantAccess(**self.ACCESS), "analysts")
+        assert report.ok and report.service_tenants == 3 and report.login_takes_internal is False
+        assert outcomes(report) == {"SHOP_PLANT_NORTH": (OK, 1, False)}
+        # No switch on the analysts' connection: it logs in as the role.
+        assert list(zip(fetches.engines, fetches.calls)) == [
+            ("analysts", (None, None)),
+            ("login", (None, None)),
+            ("login", ("SHOP_ANALYST", "SHOP_LOGIN")),
+            ("login", ("SHOP_PLANT_NORTH", "SHOP_LOGIN")),
+        ]
+        text = render(report, "SHOP_ANALYST", "SHOP_LOGIN")
+        assert "ok    the login connection cannot take SHOP_ANALYST" in text and text.endswith("Every role checks out.")
+
+    def test_a_login_connection_that_can_still_take_the_role_fails_the_check(self, fetches):
+        """The role was granted to the second user and never revoked from the first: two connections, one reach."""
+        fetches.on["analysts"] = {None: 3}
+        fetches.seen.update({None: 0, "SHOP_ANALYST": 3, "SHOP_PLANT_NORTH": 1})
+        report = check_tenant_roles("login", TenantAccess(**self.ACCESS), "analysts")
+        assert not report.ok and report.login_takes_internal is True and not report.problems
+        text = render(report, "SHOP_ANALYST", "SHOP_LOGIN")
+        assert "FAIL  the login connection can take SHOP_ANALYST" in text and "REVOKE" in text
+        assert text.endswith("1 problem.")
+
+    def test_without_the_analysts_connection_nothing_is_asked(self, fetches):
+        report = check_tenant_roles("login", TenantAccess(**self.ACCESS))
+        assert not report.ok and "analysts' connection was not given" in report.error and fetches.calls == []
+
+    def test_an_analysts_connection_that_fails_is_the_checks_failure(self, fetches):
+        fetches.on["analysts"] = {None: "JWT token is invalid"}
+        report = check_tenant_roles("login", TenantAccess(**self.ACCESS), "analysts")
+        assert not report.ok and "own count failed: JWT token is invalid" in report.error
+        assert fetches.engines == ["analysts"]
+
+    def test_one_connection_for_both_tries_nothing_and_says_nothing_about_it(self, fetches):
+        fetches.seen.update({None: 0, "SHOP_ANALYST": 3, "SHOP_PLANT_NORTH": 1})
+        report = check_tenant_roles("login", TenantAccess(**{**self.ACCESS, "internal_connection": False}))
+        assert report.ok and report.login_takes_internal is None
+        assert "login connection" not in render(report, "SHOP_ANALYST", "SHOP_LOGIN")
+
+    def test_the_verifier_takes_its_reference_on_the_analysts_connection(self, fetches):
+        fetches.on["analysts"] = {None: 3}
+        fetches.seen.update({None: 0, "SHOP_PLANT_NORTH": 1, "SHOP_ADMIN": 3})
+        access = TenantAccess(**self.ACCESS)
+        v = RoleVerifier("login", "SHOP_LOGIN", reference_run_as=access.internal_run_as, reference_engine="analysts")
+        assert access.internal_run_as == {} and v("SHOP_PLANT_NORTH") is None
+        assert list(zip(fetches.engines, fetches.calls)) == [
+            ("analysts", (None, None)),
+            ("login", ("SHOP_PLANT_NORTH", "SHOP_LOGIN")),
+        ]
+        assert "SHOP_ADMIN sees every tenant" in v("SHOP_ADMIN")
+
+    def test_the_server_hands_the_verifier_the_analysts_connection(self, fetches):
+        from agent_app.mcp_server.server import tenant_checks
+
+        fetches.on["analysts"] = {None: 3}
+        fetches.seen.update({None: 0, "SHOP_PLANT_NORTH": 1})
+        verify_role, _ = tenant_checks("login", TenantAccess(**self.ACCESS), internal_engine="analysts")
+        assert verify_role("SHOP_PLANT_NORTH") is None and fetches.engines == ["analysts", "login"]
+
+
+class TestAskerRefusal:
+    """The eval's and the canary's own logins: whether a run as one would be answered, before it is paid for."""
+
+    def test_where_nobody_is_scoped_any_login_may_ask(self):
+        assert asker_refusal(TenantAccess(internal_role="SHOP_RO", unscoped=True), "golden-set-eval") is None
+
+    def test_where_users_are_scoped_the_login_has_to_be_a_named_analyst(self):
+        scoped = dict(internal_role="SHOP_ANALYST", login_role="SHOP_LOGIN", user_roles={"ada": "SHOP_PLANT_NORTH"})
+        refusal = asker_refusal(TenantAccess(**scoped), "golden-set-eval")
+        assert "every question would be refused" in refusal and "no tenant access is configured" in refusal
+        assert 'TENANT_INTERNAL_USERS="golden-set-eval"' in refusal
+        named = TenantAccess(**scoped, internal_users=frozenset({"golden-set-eval"}))
+        assert asker_refusal(named, "golden-set-eval") is None and asker_refusal(named, "canary")
+
+    def test_a_login_scoped_to_a_tenant_would_be_answered_and_every_figure_would_differ(self):
+        """Not refused by the agent, so nothing but the scores would say so."""
+        access = TenantAccess(internal_role="SHOP_RO", default_role="SHOP_PLANT_NORTH")
+        refusal = asker_refusal(access, "golden-set-eval")
+        assert "mapped to SHOP_PLANT_NORTH" in refusal and "count every tenant" in refusal
+
+    def test_with_nothing_configured_it_says_which_setting_is_missing(self):
+        """A laptop whose .env never got its TENANT_SCOPE line: the commonest way to pay for a run of refusals."""
+        refusal = asker_refusal(TenantAccess(internal_role="SHOP_RO"), "golden-set-eval")
+        assert "tenant scope is not configured" in refusal and "TENANT_SCOPE=off where every user is internal" in refusal
+
+    def test_the_names_are_the_ones_the_runs_ask_as(self):
+        from agent_app.canary import CANARY_USER
+        from agent_app.eval.live import EVAL_USER
+
+        assert (EVAL_USER, CANARY_USER) == ("golden-set-eval", "canary")
+
+    @pytest.mark.parametrize("command", ["grade", "canary"])
+    def test_the_commands_stop_before_anything_is_asked(self, monkeypatch, command):
+        config = types.SimpleNamespace(tenant_access=TenantAccess(internal_role="SHOP_RO"))
+        monkeypatch.setattr("agent_app.one.api.one.config", config, raising=False)
+        with pytest.raises(SystemExit) as exc:
+            cli.Cli().grade() if command == "grade" else cli.Cli().canary(target="local")
+        assert "golden-set-eval" in str(exc.value.code) and "Nothing was asked" in str(exc.value.code)
 
 
 class TestUnscopedCheck:
@@ -407,19 +550,52 @@ class TestCommand:
     @staticmethod
     def configure(monkeypatch, **access):
         config = types.SimpleNamespace(
-            tenant_access=TenantAccess(internal_role="SHOP_RO", **access),
+            tenant_access=TenantAccess(**{"internal_role": "SHOP_RO", **access}),
             tenant_role_table=None,
             tenant_role_map=access.get("user_roles", {}),
         )
         monkeypatch.setattr("agent_app.one.api.one.config", config, raising=False)
-        monkeypatch.setattr("agent_app.one.api.one.engine", None, raising=False)
+        monkeypatch.setattr("agent_app.one.api.one.engine", "login", raising=False)
+        monkeypatch.setattr("agent_app.one.api.one.internal_engine", "analysts", raising=False)
 
-    def test_scoping_off_exits_zero_and_says_so(self, monkeypatch, fetches, capsys):
+    def test_scoping_off_exits_zero_and_says_what_the_connection_sees(self, monkeypatch, fetches, capsys):
         self.configure(monkeypatch, unscoped=True)
         with pytest.raises(SystemExit) as exc:
             cli.Cli().check_tenant_roles()
+        assert exc.value.code == 0 and fetches.calls == [(None, None)]
+        # Asked on the connection queries run on, not on no connection at all.
+        assert fetches.engines == ["login"]
+        out = capsys.readouterr().out
+        assert "scoping is off" in out and "(SHOP_RO), which sees 3 tenants" in out
+
+    def test_scoping_off_on_a_connection_that_sees_no_tenant_exits_one(self, monkeypatch, fetches, capsys):
+        """The one this command used to pass without asking: `off` where the login role sees nothing."""
+        fetches.seen[None] = 0
+        self.configure(monkeypatch, unscoped=True)
+        with pytest.raises(SystemExit) as exc:
+            cli.Cli().check_tenant_roles()
+        assert exc.value.code == 1 and SEES_NO_TENANT in capsys.readouterr().out
+
+    def test_scoping_off_with_no_role_in_the_connection_exits_zero_unasked(self, monkeypatch, fetches, capsys):
+        self.configure(monkeypatch, unscoped=True, internal_role=None)
+        with pytest.raises(SystemExit) as exc:
+            cli.Cli().check_tenant_roles()
         assert exc.value.code == 0 and fetches.calls == []
-        assert "scoping is off" in capsys.readouterr().out
+        assert "Nothing to check." in capsys.readouterr().out
+
+    def test_the_analysts_connection_is_the_one_the_reference_is_counted_on(self, monkeypatch, fetches, capsys):
+        fetches.on["analysts"] = {None: 3}
+        fetches.seen.update({None: 0, "SHOP_ANALYST": "not authorized", "SHOP_PLANT_NORTH": 1})
+        access = dict(TestAnalystConnection.ACCESS)
+        self.configure(monkeypatch, **access)
+        with pytest.raises(SystemExit) as exc:
+            cli.Cli().check_tenant_roles()
+        assert exc.value.code == 0 and fetches.engines[0] == "analysts" and set(fetches.engines[1:]) == {"login"}
+        # Still held by the login user: the command fails on it.
+        fetches.seen["SHOP_ANALYST"] = 3
+        with pytest.raises(SystemExit) as exc:
+            cli.Cli().check_tenant_roles()
+        assert exc.value.code == 1 and "can take SHOP_ANALYST" in capsys.readouterr().out
 
     def test_nothing_configured_exits_one(self, monkeypatch, fetches, capsys):
         self.configure(monkeypatch)

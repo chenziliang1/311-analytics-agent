@@ -86,7 +86,7 @@ def default_deps() -> WarehouseDeps:  # pragma: no cover - needs a database and 
         return _build_default_deps()
 
 
-def tenant_checks(engine, tenant_access, on_error=None):
+def tenant_checks(engine, tenant_access, on_error=None, internal_engine=None):
     """
     What the warehouse is asked before a query runs, as ``(verify_role,
     verify_unscoped)`` for :class:`WarehouseDeps`.
@@ -96,6 +96,9 @@ def tenant_checks(engine, tenant_access, on_error=None):
     sees a tenant at all: in a warehouse whose login role sees none, "off" is
     the wrong setting and not a reason to answer every question with no rows.
     Only where the connection has a role; PostgreSQL has no policy to ask.
+
+    :param internal_engine: The analysts' own connection, where there is one:
+        the count a role is compared with is taken on it.
     """
     from ..tenant_check import RoleVerifier, UnscopedCheck
 
@@ -107,6 +110,7 @@ def tenant_checks(engine, tenant_access, on_error=None):
             tenant_access.connection_role,
             on_error=on_error and (lambda e: on_error(f"role check failed: {e}")),
             reference_run_as=tenant_access.internal_run_as,
+            reference_engine=internal_engine,
         )
     elif tenant_access.unscoped and tenant_access.connection_role is not None:
         verify_unscoped = UnscopedCheck(engine, on_error=on_error)
@@ -153,8 +157,14 @@ def _build_default_deps() -> WarehouseDeps:  # pragma: no cover - needs a databa
 
     import sys
 
+    # A connection of its own only where the analysts' role has a user of its
+    # own; one.internal_engine is the query engine everywhere else.
+    internal_engine = one.internal_engine if tenant_access.internal_connection else None
     verify_role, verify_unscoped = tenant_checks(
-        one.engine, tenant_access, on_error=lambda e: print(f"[TenantAccess] {e}", file=sys.stderr)
+        one.engine,
+        tenant_access,
+        on_error=lambda e: print(f"[TenantAccess] {e}", file=sys.stderr),
+        internal_engine=internal_engine,
     )
 
     switches = lambda: NO_SWITCHES  # noqa: E731
@@ -180,6 +190,7 @@ def _build_default_deps() -> WarehouseDeps:  # pragma: no cover - needs a databa
         dialect="postgres",
         target_dialect=one.sql_dialect,
         tenant_access=tenant_access,
+        internal_engine=internal_engine,
         verify_role=verify_role,
         verify_unscoped=verify_unscoped,
         fast_path=one.config.fast_path,

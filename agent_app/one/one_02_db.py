@@ -94,25 +94,29 @@ class DbMixin:
 
         return engine
 
-    def _snowflake_private_key(self: "One", audit: bool = False) -> bytes:
+    def _snowflake_private_key(self: "One", audit: bool = False, analyst: bool = False) -> bytes:
         """
         The key-pair private key as DER bytes, from PEM text or a file.
 
         :param audit: The audit user's key (SNOWFLAKE_AUDIT_PRIVATE_KEY*)
             rather than the query user's.
+        :param analyst: The analysts' user's (SNOWFLAKE_ANALYST_PRIVATE_KEY*).
         """
         from cryptography.hazmat.primitives import serialization
 
         c = self.config
-        pem = c.snowflake_audit_private_key if audit else c.snowflake_private_key
-        path = c.snowflake_audit_private_key_path if audit else c.snowflake_private_key_path
+        name = (
+            "SNOWFLAKE_ANALYST_PRIVATE_KEY" if analyst
+            else "SNOWFLAKE_AUDIT_PRIVATE_KEY" if audit
+            else "SNOWFLAKE_PRIVATE_KEY"
+        )
+        pem, path = getattr(c, name.lower()), getattr(c, f"{name.lower()}_path")
         if pem:
             # Secrets and environment variables flatten newlines; restore them.
             data = pem.replace("\\n", "\n").encode("utf-8")
         elif path:
             data = Path(path).expanduser().read_bytes()
         else:
-            name = "SNOWFLAKE_AUDIT_PRIVATE_KEY" if audit else "SNOWFLAKE_PRIVATE_KEY"
             raise ValueError(
                 f"WAREHOUSE is snowflake but neither {name} nor {name}_PATH is set."
             )
@@ -123,7 +127,7 @@ class DbMixin:
             serialization.NoEncryption(),
         )
 
-    def _new_snowflake_engine(self: "One", audit: bool = False) -> sa.Engine:
+    def _new_snowflake_engine(self: "One", audit: bool = False, analyst: bool = False) -> sa.Engine:
         """
         The Snowflake warehouse, as the read-only service user.
 
@@ -135,23 +139,27 @@ class DbMixin:
         :param audit: Connect as the audit writer instead (SNOWFLAKE_AUDIT_ROLE,
             and SNOWFLAKE_AUDIT_USER with its key when one is named), in the
             audit schema: that role has no USAGE on the data's.
+        :param analyst: Connect as the internal analysts' own user
+            (SNOWFLAKE_ANALYST_USER) and role (TENANT_INTERNAL_ROLE).
         """
         c = self.config
         separate_user = audit and bool(c.snowflake_audit_private_key or c.snowflake_audit_private_key_path)
+        if analyst:
+            username, role = c.snowflake_analyst_user, c.tenant_internal_role
+        else:
+            username = c.snowflake_audit_user if separate_user else c.snowflake_user
+            role = c.snowflake_audit_role if audit else c.snowflake_role
         url = sa.URL.create(
             drivername="snowflake",
-            username=(c.snowflake_audit_user if separate_user else c.snowflake_user),
+            username=username,
             host=c.snowflake_account,
             database=f"{c.snowflake_database}/{AUDIT_SCHEMA if audit else c.snowflake_schema}",
-            query={
-                "warehouse": c.snowflake_warehouse,
-                "role": c.snowflake_audit_role if audit else c.snowflake_role,
-            },
+            query={"warehouse": c.snowflake_warehouse, "role": role},
         )
         engine = sa.create_engine(
             url,
             connect_args={
-                "private_key": self._snowflake_private_key(audit=separate_user),
+                "private_key": self._snowflake_private_key(audit=separate_user, analyst=analyst),
                 "session_parameters": {
                     "STATEMENT_TIMEOUT_IN_SECONDS": 45,
                     "QUERY_TAG": "citypulse-311-lens",
@@ -202,6 +210,21 @@ class DbMixin:
         if self.config.warehouse == "snowflake":
             return self._new_snowflake_engine()
         return self._new_postgres_engine(schema_name=self.config.schema_name)
+
+    @cached_property
+    def internal_engine(self: "One") -> sa.Engine:
+        """
+        The engine a read that needs every tenant goes through: an internal
+        analyst's query, a reference value, the count a role is compared with.
+
+        With SNOWFLAKE_ANALYST_USER set, a connection of its own as that user
+        and TENANT_INTERNAL_ROLE, which the login connection's user then does
+        not hold. Without it, the query engine: the read switches to the role
+        there (``TenantAccess.internal_run_as``), or already runs as it.
+        """
+        if self.config.warehouse == "snowflake" and self.config.snowflake_analyst_user:
+            return self._new_snowflake_engine(analyst=True)
+        return self.engine
 
     @cached_property
     def audit_engine(self: "One") -> sa.Engine:

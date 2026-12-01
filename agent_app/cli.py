@@ -113,12 +113,13 @@ class Cli:
                 raise SystemExit("AGENTCORE_RUNTIME_ARN is not set; nothing to ask. Use --target local to run the agent here.")
             ask = c.remote_ask(one.bedrock_agentcore_client(), arn)
         elif target == "local":
+            self._may_ask_as_the_eval_login()
             ask = c.local_ask()
         else:
             raise SystemExit(f"--target must be remote or local, not {target!r}")
         print(f"Canary: {len(selected)} questions to the {target} agent\n")
         reference = c.compiled_reference(
-            one.engine, registry, one.sql_dialect, one.config.tenant_access.internal_run_as
+            one.internal_engine, registry, one.sql_dialect, one.config.tenant_access.internal_run_as
         )
         results = c.run(selected, ask, reference)
         print(c.render(results))
@@ -128,6 +129,21 @@ class Cli:
             c.publish(one.metrics("canary"), results)
             print("Published CanaryQuestions and CanaryFailures.")
         raise SystemExit(1 if report["failed"] else 0)
+
+    @staticmethod
+    def _may_ask_as_the_eval_login() -> None:
+        """
+        Exit before a model is called when the agent in this process would
+        refuse the eval's own login, or scope it to one tenant: the run would
+        cost what a real one does and say nothing about the agent.
+        """
+        from agent_app.api import one
+        from agent_app.eval.live import EVAL_USER
+        from agent_app.tenant_check import asker_refusal
+
+        refusal = asker_refusal(one.config.tenant_access, EVAL_USER)
+        if refusal:
+            raise SystemExit(refusal)
 
     def switch(self, action: str = "show", name: str = "", on: bool = False, reason: str = "") -> None:
         """
@@ -206,10 +222,13 @@ class Cli:
         every tenant is TENANT_INTERNAL_USERS). Where the connection logs in
         as a role of its own (TENANT_INTERNAL_ROLE is set), it also fails if
         that login role sees any tenant: it is what a query runs as when no
-        role was switched to. With scoping off
-        (TENANT_SCOPE=off, what infra/app.py deploys) it checks nothing and exits
-        0; with nothing configured at all it fails, since every query would
-        be refused. Read-only.
+        role was switched to. Where the analysts' role has a user of its own
+        (SNOWFLAKE_ANALYST_USER), it fails if the login connection can still
+        take that role. With scoping off (TENANT_SCOPE=off, what infra/app.py
+        deploys) there is no role to ask, and it asks the one thing left: that
+        the connection sees a tenant, since "off" on a login role that sees
+        none answers every question with no rows. With nothing configured at
+        all it fails, since every query would be refused. Read-only.
         """
         from agent_app.api import one
         from agent_app.tenant_check import check_tenant_roles, render
@@ -231,7 +250,14 @@ class Cli:
                     on_error=table_errors.append,
                 ),
             )
-        report = check_tenant_roles(one.engine if access.enabled else None, access)
+        # An engine only where there is something to ask it: a deployment
+        # with nothing configured may have no warehouse credentials either.
+        asks = access.enabled or (access.unscoped and access.connection_role is not None)
+        report = check_tenant_roles(
+            one.engine if asks else None,
+            access,
+            one.internal_engine if access.internal_connection else None,
+        )
         print(render(report, access.internal_role, access.login_role))
         for e in table_errors:
             print(f"FAIL  {e}; only TENANT_ROLE_MAP and the default were checked")
@@ -352,6 +378,7 @@ class Cli:
 
         from pathlib import Path
 
+        self._may_ask_as_the_eval_login()
         golden_path = Path(golden) if golden else path_enum.path_golden_cases_yml
         wanted = _as_word_list(cases)
         selected = [
@@ -517,6 +544,11 @@ class Cli:
                 db["SNOWFLAKE_AUDIT_PRIVATE_KEY"] = c.snowflake_audit_private_key or (
                     Path(c.snowflake_audit_private_key_path).expanduser().read_text()
                 )
+            if c.snowflake_analyst_private_key or c.snowflake_analyst_private_key_path:
+                # And the analysts' user's, when the internal role has one.
+                db["SNOWFLAKE_ANALYST_PRIVATE_KEY"] = c.snowflake_analyst_private_key or (
+                    Path(c.snowflake_analyst_private_key_path).expanduser().read_text()
+                )
         payloads = {
             llm_secret: {"ANTHROPIC_API_KEY": c.anthropic_api_key},
             db_secret: db,
@@ -605,7 +637,7 @@ class Cli:
             f"({one.warehouse_schema})"
         )
         results = replay(
-            one.engine, registry, dialect=one.sql_dialect, run_as=one.config.tenant_access.internal_run_as
+            one.internal_engine, registry, dialect=one.sql_dialect, run_as=one.config.tenant_access.internal_run_as
         )
         for r in results:
             mark = "PASS" if r.ok else "FAIL"

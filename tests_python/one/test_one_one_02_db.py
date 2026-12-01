@@ -63,6 +63,8 @@ class TestSnowflakeSessions:
 
         if settings.pop("audit_key", False):
             settings["snowflake_audit_private_key_path"] = key_file("audit.p8")
+        if settings.pop("analyst_key", False):
+            settings["snowflake_analyst_private_key_path"] = key_file("analyst.p8")
         o = One()
         o.config = Config(
             warehouse="snowflake", snowflake_account="acme-1", snowflake_user="SHOP_RO_SVC",
@@ -115,6 +117,45 @@ class TestSnowflakeSessions:
         # The same user here: it holds both roles, and only the role differs.
         assert (url.username, url.query["role"], url.database) == ("SHOP_RO_SVC", "SHOP_AUDIT_WRITER", "SHOP/CITYPULSE_AUDIT")
         assert (o.engine.url.query["role"], o.engine.url.database) == ("SHOP_RO", "SHOP/DATA")
+
+    def test_without_an_analysts_user_the_internal_engine_is_the_query_engine(self, tmp_path):
+        assert (o := self.one_with(tmp_path)).internal_engine is o.engine
+        # A second role on the one user: still the one connection, which switches.
+        assert (o := self.one_with(tmp_path, tenant_internal_role="SHOP_ANALYST")).internal_engine is o.engine
+
+    def test_the_analysts_user_connects_as_the_internal_role_with_its_own_key(self, tmp_path):
+        from agent_app.one.one_02_db import secondary_roles_off
+
+        o = self.one_with(
+            tmp_path, tenant_internal_role="SHOP_ANALYST", snowflake_analyst_user="SHOP_ANALYST_SVC", analyst_key=True
+        )
+        url = o.internal_engine.url
+        assert o.internal_engine is not o.engine
+        # The data's schema, unlike the audit writer's connection: it reads what users read.
+        assert (url.username, url.query["role"], url.database) == ("SHOP_ANALYST_SVC", "SHOP_ANALYST", "SHOP/DATA")
+        assert (o.engine.url.username, o.engine.url.query["role"]) == ("SHOP_RO_SVC", "SHOP_RO")
+        assert o._snowflake_private_key(analyst=True) != o._snowflake_private_key()
+        assert sa.event.contains(o.internal_engine, "connect", secondary_roles_off)
+
+    def test_each_connection_is_opened_with_its_own_users_key(self, tmp_path, monkeypatch):
+        """A second user opened with the first one's key is refused by the warehouse, at the first query."""
+        from agent_app.one import one_02_db
+
+        opened, create_engine = {}, sa.create_engine
+
+        def recording(url, **kwargs):
+            opened[url.username] = kwargs["connect_args"]["private_key"]
+            return create_engine(url, **kwargs)
+
+        monkeypatch.setattr(one_02_db.sa, "create_engine", recording)
+        o = self.one_with(
+            tmp_path, tenant_internal_role="SHOP_ANALYST", snowflake_analyst_user="SHOP_ANALYST_SVC", analyst_key=True
+        )
+        o.engine, o.internal_engine
+        assert opened == {
+            "SHOP_RO_SVC": o._snowflake_private_key(),
+            "SHOP_ANALYST_SVC": o._snowflake_private_key(analyst=True),
+        }
 
     def test_an_audit_user_of_its_own_connects_with_its_own_key(self, tmp_path):
         o = self.one_with(
