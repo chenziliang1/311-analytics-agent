@@ -109,19 +109,32 @@ def jsonl_feedback_log(path: Path) -> FeedbackSink:
     return write
 
 
-def warehouse_feedback_log(engine) -> FeedbackSink:
+def warehouse_feedback_log(engine, on_error: T.Callable[[Exception], None] | None = None) -> FeedbackSink:
     """
     Inserts into CITYPULSE_AUDIT.FEEDBACK, synchronously: unlike the query
     audit nobody is waiting on an answer here, and the user should only see
     "thanks" once the vote is stored.
+
+    :param engine: An engine, or a function returning one, called per vote
+        (see :func:`agent_app.mcp_server.audit.warehouse_audit_log`).
+    :param on_error: Called with the exception when the insert fails, before
+        it is raised: the user is told, and so is whoever watches the count.
     """
     import sqlalchemy as sa
 
     statement = sa.text(_INSERT)
 
     def write(fb: Feedback) -> None:
-        with engine.begin() as conn:
-            conn.execute(statement, fb.to_row())
+        try:
+            with (engine() if callable(engine) else engine).begin() as conn:
+                conn.execute(statement, fb.to_row())
+        except Exception as e:
+            if on_error is not None:
+                try:
+                    on_error(e)
+                except Exception:  # pragma: no cover
+                    pass
+            raise
 
     return write
 

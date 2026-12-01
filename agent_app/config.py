@@ -252,6 +252,17 @@ class Config:
     #: from Secrets Manager. Locally, snowflake_private_key_path is simpler.
     snowflake_private_key: str | None = dataclasses.field(default=None)
     snowflake_private_key_path: str | None = dataclasses.field(default=None)
+    #: The role QUERY_LOG and FEEDBACK rows are written as, on a connection of
+    #: its own, so the role that runs a user's query holds no INSERT anywhere.
+    #: None: writes run as snowflake_role, on the query connection's engine.
+    snowflake_audit_role: str | None = dataclasses.field(default=None)
+    #: The service user that holds the audit role. A user of its own means the
+    #: query user cannot take the role at all; None reuses snowflake_user,
+    #: which then holds both roles and relies on secondary roles being off.
+    snowflake_audit_user: str | None = dataclasses.field(default=None)
+    #: The audit user's key, as snowflake_private_key and its path are.
+    snowflake_audit_private_key: str | None = dataclasses.field(default=None)
+    snowflake_audit_private_key_path: str | None = dataclasses.field(default=None)
     #: Per-user tenant scope: sign-in login -> the warehouse role that user's
     #: queries run as, so the row access policy sees their tenant's role and
     #: not the service connection's cross-tenant one. Empty, with no default
@@ -332,6 +343,7 @@ class Config:
             raise ValueError(
                 f"Unknown WAREHOUSE {self.warehouse!r}. Expected postgres or snowflake."
             )
+        self._check_audit_role()
         self.llm_provider = (self.llm_provider or "").strip().lower()
         if self.llm_provider not in DEFAULT_MODEL_ID:
             raise ValueError(
@@ -380,6 +392,37 @@ class Config:
             model_family(self.llm_provider, self.model_id),
             model_family(self.sql_writer_provider, self.sql_writer_model_id),
         }
+
+    def _check_audit_role(self) -> None:
+        """
+        A split that is not one must not start: the same role under a second
+        name, or a second user and key with no role to connect as.
+        """
+        from .tenant_access import check_role_name
+
+        role, user = self.snowflake_audit_role, self.snowflake_audit_user
+        has_key = bool(self.snowflake_audit_private_key or self.snowflake_audit_private_key_path)
+        if role is None:
+            if user or has_key:
+                raise ValueError(
+                    "SNOWFLAKE_AUDIT_USER or its key is set but SNOWFLAKE_AUDIT_ROLE is not. "
+                    "Name the role the audit rows are written as, or clear all three."
+                )
+            return
+        check_role_name(role, "SNOWFLAKE_AUDIT_ROLE")
+        if role.upper() == (self.snowflake_role or "").upper():
+            raise ValueError(
+                f"SNOWFLAKE_AUDIT_ROLE is {role}, the role queries run as (SNOWFLAKE_ROLE). "
+                "That splits nothing: name a role that can only INSERT into the audit "
+                "tables, or leave it empty."
+            )
+        separate_user = bool(user) and user.upper() != (self.snowflake_user or "").upper()
+        if separate_user != has_key:
+            raise ValueError(
+                "SNOWFLAKE_AUDIT_USER and its key go together: a user of its own needs "
+                "SNOWFLAKE_AUDIT_PRIVATE_KEY or SNOWFLAKE_AUDIT_PRIVATE_KEY_PATH, and a "
+                "second key means nothing without a second user."
+            )
 
     @property
     def tenant_access(self):
@@ -478,6 +521,10 @@ class Config:
             snowflake_schema=get_env("SNOWFLAKE_SCHEMA"),
             snowflake_private_key=get_env("SNOWFLAKE_PRIVATE_KEY"),
             snowflake_private_key_path=get_env("SNOWFLAKE_PRIVATE_KEY_PATH"),
+            snowflake_audit_role=get_env("SNOWFLAKE_AUDIT_ROLE") or None,
+            snowflake_audit_user=get_env("SNOWFLAKE_AUDIT_USER") or None,
+            snowflake_audit_private_key=get_env("SNOWFLAKE_AUDIT_PRIVATE_KEY") or None,
+            snowflake_audit_private_key_path=get_env("SNOWFLAKE_AUDIT_PRIVATE_KEY_PATH") or None,
             tenant_role_map=parse_role_map(get_env("TENANT_ROLE_MAP")),
             tenant_default_role=get_env("TENANT_DEFAULT_ROLE") or None,
             tenant_role_table=get_env("TENANT_ROLE_TABLE") or None,
