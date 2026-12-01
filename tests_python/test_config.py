@@ -119,6 +119,7 @@ class TestConfig:
             (dict(tenant_default_role="SHOP_GUEST"), "TENANT_DEFAULT_ROLE"),
             (dict(tenant_role_table="AUDIT.USER_ROLE_ACCESS"), "TENANT_ROLE_TABLE"),
             (dict(tenant_internal_users=frozenset({"bo"})), "TENANT_INTERNAL_USERS"),
+            (dict(tenant_internal_role="SHOP_ANALYST"), "TENANT_INTERNAL_ROLE"),
         ],
     )
     def test_tenant_scope_off_beside_a_map_is_an_error(self, mapping, named):
@@ -162,6 +163,74 @@ class TestConfig:
     def test_the_default_may_not_be_the_service_role(self):
         with pytest.raises(ValueError, match="TENANT_DEFAULT_ROLE is the service role"):
             Config(warehouse="snowflake", snowflake_role="SHOP_RO", tenant_default_role="SHOP_RO")
+
+    SCOPED = dict(warehouse="snowflake", snowflake_role="SHOP_LOGIN", tenant_internal_role="SHOP_ANALYST")
+
+    def test_with_an_internal_role_the_connection_is_a_login_role_and_analysts_switch(self):
+        access = Config(**self.SCOPED, tenant_internal_users={"bo"}, tenant_role_map={"ada": "SHOP_PLANT_NORTH"}).tenant_access
+        assert (access.internal_role, access.login_role, access.connection_role) == ("SHOP_ANALYST", "SHOP_LOGIN", "SHOP_LOGIN")
+        bo = access.role_for("bo")
+        assert (bo.role, bo.switch, bo.internal) == ("SHOP_ANALYST", True, True)
+        assert access.internal_run_as == dict(role="SHOP_ANALYST", restore_role="SHOP_LOGIN")
+        # Without one nothing changed: the connection's own role is the analysts'.
+        plain = Config(warehouse="snowflake", snowflake_role="SHOP_RO", tenant_internal_users={"bo"}).tenant_access
+        assert plain.login_role is None and plain.internal_run_as == {}
+
+    def test_the_internal_role_alone_does_not_configure_scope(self):
+        """It says how analysts run, not who is one: with nothing else set, everyone is still refused."""
+        access = Config(**self.SCOPED).tenant_access
+        assert not access.enabled and access.role_for("bo").refused
+
+    def test_the_internal_role_is_not_the_connections_own(self):
+        with pytest.raises(ValueError, match="TENANT_INTERNAL_ROLE is SNOWFLAKE_ROLE itself"):
+            Config(warehouse="snowflake", snowflake_role="SHOP_RO", tenant_internal_role="shop_ro")
+
+    def test_the_internal_role_needs_a_warehouse_with_roles(self):
+        with pytest.raises(ValueError, match="TENANT_INTERNAL_ROLE is set but WAREHOUSE is not snowflake"):
+            Config(tenant_internal_role="SHOP_ANALYST")
+        with pytest.raises(ValueError, match="TENANT_INTERNAL_ROLE"):
+            Config(warehouse="snowflake", snowflake_role="SHOP_LOGIN", tenant_internal_role="SHOP ANALYST")
+
+    @pytest.mark.parametrize("scope", [None, "off", "on"])
+    @pytest.mark.parametrize("role", ["SHOP_ANALYST", "shop_analyst", "SYSADMIN"])
+    def test_the_connection_does_not_log_in_as_another_cross_tenant_role(self, scope, role):
+        """
+        The way round the login role: connect as the analysts' role and say
+        "off". Refused whatever TENANT_SCOPE says, since "off" is the case
+        it is for.
+        """
+        with pytest.raises(ValueError, match="SNOWFLAKE_ROLE is .* a role the row access policy shows"):
+            Config(
+                warehouse="snowflake", snowflake_role=role, tenant_scope=scope,
+                tenant_cross_tenant_roles={"SHOP_ANALYST"},
+            )
+        # The agent's own role is not in the list, and Postgres has no role at all.
+        Config(warehouse="snowflake", snowflake_role="SHOP_RO", tenant_scope=scope, tenant_cross_tenant_roles={"SHOP_ANALYST"})
+        Config(snowflake_role=role, tenant_scope=scope, tenant_cross_tenant_roles={"SHOP_ANALYST"})
+
+    def test_the_committed_list_refuses_the_demo_warehouses_analyst_role_as_the_connection(self):
+        """With .env.defaults as shipped, SNOWFLAKE_ROLE=CITYPULSE_ANALYST and "off" does not start."""
+        from dotenv import dotenv_values
+
+        from agent_app.paths import path_enum
+        from agent_app.tenant_access import parse_roles
+
+        committed = dotenv_values(path_enum.path_env_defaults)
+        listed = parse_roles(committed["TENANT_CROSS_TENANT_ROLES"])
+        assert not committed["TENANT_INTERNAL_ROLE"] and committed["SNOWFLAKE_ROLE"] not in listed
+        with pytest.raises(ValueError, match="SNOWFLAKE_ROLE is CITYPULSE_ANALYST"):
+            Config(warehouse="snowflake", snowflake_role="CITYPULSE_ANALYST", tenant_scope="off", tenant_cross_tenant_roles=listed)
+
+    def test_with_an_internal_role_the_map_and_default_may_not_name_it(self):
+        with pytest.raises(ValueError, match="TENANT_ROLE_MAP maps 'ada' to the internal analysts' role"):
+            Config(**self.SCOPED, tenant_role_map={"ada": "shop_analyst"})
+        with pytest.raises(ValueError, match="TENANT_DEFAULT_ROLE is the internal analysts' role"):
+            Config(**self.SCOPED, tenant_default_role="SHOP_ANALYST")
+
+    def test_the_internal_role_is_read_from_the_environment(self, monkeypatch):
+        assert Config.new_from_env_var().tenant_internal_role is None
+        monkeypatch.setenv("TENANT_INTERNAL_ROLE", "SHOP_ANALYST")
+        assert Config.new_from_env_var(warehouse="snowflake", snowflake_role="SHOP_LOGIN").tenant_internal_role == "SHOP_ANALYST"
 
     def test_a_login_is_internal_or_mapped_not_both(self):
         with pytest.raises(ValueError, match="bo is in both TENANT_INTERNAL_USERS and TENANT_ROLE_MAP"):

@@ -116,7 +116,10 @@ class Cli:
         else:
             raise SystemExit(f"--target must be remote or local, not {target!r}")
         print(f"Canary: {len(selected)} questions to the {target} agent\n")
-        results = c.run(selected, ask, c.compiled_reference(one.engine, registry, one.sql_dialect))
+        reference = c.compiled_reference(
+            one.engine, registry, one.sql_dialect, one.config.tenant_access.internal_run_as
+        )
+        results = c.run(selected, ask, reference)
         print(c.render(results))
         report = c.summary(results, target)
         print(f"\nReport: {c.write_report(path_enum.dir_canary_reports, report)}")
@@ -199,7 +202,10 @@ class Cli:
         tenant (the row access policy has nothing for it), a role that sees
         every tenant, and a map that names the service role itself or another
         role the policy lets through, TENANT_CROSS_TENANT_ROLES (the way to
-        every tenant is TENANT_INTERNAL_USERS). With scoping off
+        every tenant is TENANT_INTERNAL_USERS). Where the connection logs in
+        as a role of its own (TENANT_INTERNAL_ROLE is set), it also fails if
+        that login role sees any tenant: it is what a query runs as when no
+        role was switched to. With scoping off
         (TENANT_SCOPE=off, what infra/app.py deploys) it checks nothing and exits
         0; with nothing configured at all it fails, since every query would
         be refused. Read-only.
@@ -225,7 +231,7 @@ class Cli:
                 ),
             )
         report = check_tenant_roles(one.engine if access.enabled else None, access)
-        print(render(report, access.internal_role))
+        print(render(report, access.internal_role, access.login_role))
         for e in table_errors:
             print(f"FAIL  {e}; only TENANT_ROLE_MAP and the default were checked")
         raise SystemExit(0 if report.ok and not table_errors else 1)
@@ -565,7 +571,9 @@ class Cli:
             f"Semantic layer {registry.version}: replaying on {one.config.warehouse} "
             f"({one.warehouse_schema})"
         )
-        results = replay(one.engine, registry, dialect=one.sql_dialect)
+        results = replay(
+            one.engine, registry, dialect=one.sql_dialect, run_as=one.config.tenant_access.internal_run_as
+        )
         for r in results:
             mark = "PASS" if r.ok else "FAIL"
             actual = "error" if r.actual is None else f"{r.actual:.6g}"

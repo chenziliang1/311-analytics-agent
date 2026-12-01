@@ -1,0 +1,48 @@
+-- A login role that sees no tenant, for a warehouse that serves customers.
+-- Run once in a Snowsight worksheet as ACCOUNTADMIN, after the account's own
+-- bootstrap. Rendered by infra/snowflake/scoped.py, which fills in the public
+-- key; the grants on the tables are the loader's (`scoped.py grant`).
+--
+-- The demo's agent connects as CITYPULSE_RO, which the row access policy
+-- shows every tenant to: a deployment that loses its tenant configuration,
+-- or says TENANT_SCOPE=off where it should say on, has every tenant in reach.
+-- Here the connection's own role is shown none, so either mistake reads no
+-- rows, and the warehouse is what says so.
+
+USE ROLE ACCOUNTADMIN;
+
+-- CITYPULSE_LOGIN    What the agent connects as (SNOWFLAKE_ROLE). Not in the
+--                    row access policy and mapped to no tenant: it reads the
+--                    table definitions, the role and switch tables, writes
+--                    the audit log, and sees no tenant's rows.
+-- CITYPULSE_ANALYST  Every tenant, by the policy's own list. Switched to for
+--                    one query at a time, for the logins in
+--                    TENANT_INTERNAL_USERS (TENANT_INTERNAL_ROLE).
+CREATE ROLE IF NOT EXISTS CITYPULSE_LOGIN;
+CREATE ROLE IF NOT EXISTS CITYPULSE_ANALYST;
+GRANT ROLE CITYPULSE_LOGIN TO ROLE SYSADMIN;
+GRANT ROLE CITYPULSE_ANALYST TO ROLE SYSADMIN;
+GRANT USAGE ON WAREHOUSE CITYPULSE_WH TO ROLE CITYPULSE_LOGIN;
+GRANT USAGE ON WAREHOUSE CITYPULSE_WH TO ROLE CITYPULSE_ANALYST;
+
+-- A user of its own, and CITYPULSE_RO is not granted to it: with that role
+-- in reach, SNOWFLAKE_ROLE=CITYPULSE_RO would bring every tenant back.
+-- Secondary roles off: the policy reads CURRENT_ROLE(), so they would not
+-- widen what it shows, but a session's privileges should be its role's and
+-- nothing more. Left unset the default is ('ALL') (the 2024_08 bundle).
+CREATE USER IF NOT EXISTS CITYPULSE_SCOPED_SVC
+  TYPE = SERVICE
+  DEFAULT_ROLE = CITYPULSE_LOGIN
+  DEFAULT_WAREHOUSE = CITYPULSE_WH
+  DEFAULT_SECONDARY_ROLES = ()
+  RSA_PUBLIC_KEY = '{{SCOPED_PUBLIC_KEY}}';
+GRANT ROLE CITYPULSE_LOGIN TO USER CITYPULSE_SCOPED_SVC;
+GRANT ROLE CITYPULSE_ANALYST TO USER CITYPULSE_SCOPED_SVC;
+-- One line per tenant role the agent may run a customer's query as.
+GRANT ROLE CITYPULSE_TENANT_DEMO TO USER CITYPULSE_SCOPED_SVC;
+
+-- What to read in the output: DEFAULT_ROLE is CITYPULSE_LOGIN,
+-- DEFAULT_SECONDARY_ROLES is [], and the user holds CITYPULSE_LOGIN,
+-- CITYPULSE_ANALYST and the tenant roles, not CITYPULSE_RO.
+DESC USER CITYPULSE_SCOPED_SVC;
+SHOW GRANTS TO USER CITYPULSE_SCOPED_SVC;

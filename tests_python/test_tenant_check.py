@@ -18,7 +18,9 @@ from agent_app.tenant_check import (
     NO_TENANT,
     OK,
     SERVICE_ROLE,
+    SEES_NO_TENANT,
     RoleVerifier,
+    UnscopedCheck,
     check_tenant_roles,
     render,
 )
@@ -194,6 +196,124 @@ def test_nothing_configured_is_a_failure_not_scoping_off(fetches):
     report = check_tenant_roles(None, TenantAccess(internal_role="SHOP_RO"))
     assert not report.ok and not report.enabled and fetches.calls == []
     assert render(report).startswith("FAIL") and "not configured" in render(report)
+
+
+class TestLoginRole:
+    """The connection logs in as a role that sees no tenant; the analysts' role is a second one."""
+
+    ACCESS = dict(internal_role="SHOP_ANALYST", login_role="SHOP_LOGIN", user_roles={"ada": "SHOP_PLANT_NORTH"})
+
+    def test_every_tenant_is_counted_as_the_analysts_role_and_the_login_role_must_see_none(self, fetches):
+        fetches.seen.update({None: 0, "SHOP_ANALYST": 3, "SHOP_PLANT_NORTH": 1})
+        report = check_tenant_roles(None, TenantAccess(**self.ACCESS))
+        assert report.ok and report.service_tenants == 3
+        assert outcomes(report) == {"SHOP_PLANT_NORTH": (OK, 1, False)}
+        # Each switch goes back to the login role, not to the analysts'.
+        assert fetches.calls == [("SHOP_ANALYST", "SHOP_LOGIN"), (None, None), ("SHOP_PLANT_NORTH", "SHOP_LOGIN")]
+        text = render(report, "SHOP_ANALYST", "SHOP_LOGIN")
+        assert "internal analysts' role (SHOP_ANALYST) sees 3 tenants" in text
+        assert "ok    the login role (SHOP_LOGIN) sees no tenant" in text and text.endswith("Every role checks out.")
+
+    @pytest.mark.parametrize("seen", [3, 1, (0, 2)])
+    def test_a_login_role_that_sees_a_tenant_fails_the_check(self, fetches, seen):
+        """It is what a query runs as when nothing switched a role: one tenant is one too many."""
+        fetches.seen.update({None: seen, "SHOP_ANALYST": 3, "SHOP_PLANT_NORTH": 1})
+        report = check_tenant_roles(None, TenantAccess(**self.ACCESS))
+        assert not report.ok and report.login_role_sees_a_tenant and not report.problems
+        text = render(report, "SHOP_ANALYST", "SHOP_LOGIN")
+        assert "FAIL  the login role (SHOP_LOGIN) sees" in text and text.endswith("1 problem.")
+
+    def test_a_login_role_that_could_not_be_counted_fails_the_check(self, fetches):
+        fetches.seen.update({None: "warehouse is suspended", "SHOP_ANALYST": 3})
+        report = check_tenant_roles(None, TenantAccess(**self.ACCESS))
+        assert not report.ok and "the login role's count failed" in report.error
+
+    def test_the_analysts_role_that_cannot_be_taken_fails_the_check(self, fetches):
+        fetches.seen.update({None: 0, "SHOP_ANALYST": "Role 'SHOP_ANALYST' does not exist or not authorized"})
+        report = check_tenant_roles(None, TenantAccess(**self.ACCESS))
+        assert not report.ok and "the internal analysts' role's own count failed" in report.error
+        assert fetches.calls == [("SHOP_ANALYST", "SHOP_LOGIN")]
+
+    def test_the_verifier_compares_a_role_with_the_analysts_not_with_the_login_role(self, fetches):
+        """Compared with the login role's nothing, every role would be "as broad as the service role"."""
+        fetches.seen.update({None: 0, "SHOP_ANALYST": 3, "SHOP_PLANT_NORTH": 1, "SHOP_ADMIN": 3})
+        v = RoleVerifier(None, "SHOP_LOGIN", reference_run_as=dict(role="SHOP_ANALYST", restore_role="SHOP_LOGIN"))
+        assert v("SHOP_PLANT_NORTH") is None
+        assert fetches.calls == [("SHOP_ANALYST", "SHOP_LOGIN"), ("SHOP_PLANT_NORTH", "SHOP_LOGIN")]
+        assert "SHOP_ADMIN sees every tenant" in v("SHOP_ADMIN")
+
+
+class TestUnscopedCheck:
+    """TENANT_SCOPE=off, asked of the warehouse: does this connection see a tenant at all."""
+
+    @staticmethod
+    def check():
+        clock, errors = {"t": 0.0}, []
+        return UnscopedCheck(None, ttl_seconds=300, clock=lambda: clock["t"], on_error=errors.append), clock, errors
+
+    def test_a_connection_that_sees_tenants_is_asked_once(self, fetches):
+        check, clock, errors = self.check()
+        assert check() is None and check() is None
+        clock["t"] = 10_000
+        assert check() is None and fetches.calls == [(None, None)] and not errors
+
+    def test_a_connection_that_sees_no_tenant_refuses_everyone(self, fetches):
+        """"off" in a warehouse whose login role sees nothing: say so, do not answer "no rows" all day."""
+        fetches.seen[None] = 0
+        check, clock, _ = self.check()
+        assert check() == SEES_NO_TENANT and check() == SEES_NO_TENANT
+        assert len(fetches.calls) == 1  # the refusal is kept for the TTL
+        assert "TENANT_SCOPE=on" in SEES_NO_TENANT and "TENANT_INTERNAL_ROLE" in SEES_NO_TENANT
+        # Loaded, or re-granted, since: asked again once the refusal is stale.
+        fetches.seen[None] = 3
+        assert check() == SEES_NO_TENANT
+        clock["t"] = 301
+        assert check() is None and len(fetches.calls) == 2
+
+    def test_requests_with_a_tenant_count_as_seeing_one(self, fetches):
+        fetches.seen[None] = (0, 2)
+        check, _, _ = self.check()
+        assert check() is None
+
+    def test_a_count_that_fails_refuses_and_is_asked_again(self, fetches):
+        fetches.seen[None] = "warehouse is suspended"
+        check, _, errors = self.check()
+        assert check() == "tenant scope could not be verified in the warehouse"
+        assert "suspended" in errors[0]  # the warehouse's words go to the log, not the user
+        fetches.seen[None] = 3
+        assert check() is None and len(fetches.calls) == 2
+
+
+class TestServerWiring:
+    """Which of the two questions the tools server asks, for what the deployment says."""
+
+    @staticmethod
+    def checks(**access):
+        from agent_app.mcp_server.server import tenant_checks
+
+        errors = []
+        return (*tenant_checks(None, TenantAccess(**access), on_error=errors.append), errors)
+
+    def test_scope_off_on_a_connection_with_a_role_asks_whether_it_sees_a_tenant(self, fetches):
+        fetches.seen[None] = 0
+        verify_role, verify_unscoped, _ = self.checks(internal_role="SHOP_LOGIN", unscoped=True)
+        assert verify_unscoped() == SEES_NO_TENANT and verify_role("SHOP_PLANT_NORTH") is None
+        assert fetches.calls == [(None, None)]
+
+    def test_scope_off_with_no_role_in_the_connection_asks_nothing(self, fetches):
+        """PostgreSQL: no role, no policy, nothing "sees no tenant" could mean."""
+        fetches.seen[None] = 0
+        _, verify_unscoped, _ = self.checks(internal_role=None, unscoped=True)
+        assert verify_unscoped() is None and fetches.calls == []
+
+    def test_a_scoped_deployment_asks_about_roles_against_the_analysts_and_restores_the_login_role(self, fetches):
+        fetches.seen.update({None: 0, "SHOP_ANALYST": 3, "SHOP_PLANT_NORTH": 1, "SHOP_GONE": "not authorized"})
+        verify_role, verify_unscoped, errors = self.checks(
+            internal_role="SHOP_ANALYST", login_role="SHOP_LOGIN", user_roles={"ada": "SHOP_PLANT_NORTH"}
+        )
+        assert verify_unscoped() is None and verify_role("SHOP_PLANT_NORTH") is None
+        assert fetches.calls == [("SHOP_ANALYST", "SHOP_LOGIN"), ("SHOP_PLANT_NORTH", "SHOP_LOGIN")]
+        assert verify_role("SHOP_GONE") and errors[0].startswith("role check failed") and "not authorized" in errors[0]
 
 
 class TestRoleVerifier:

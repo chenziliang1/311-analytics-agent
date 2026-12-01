@@ -29,6 +29,15 @@ deployment the people who see every tenant are named in their own list
 one of those roles is refused: one wrong role in a row otherwise turns a
 customer's user into an analyst over all of them, and whoever may write the
 role table would be deciding who that is.
+
+All of that is this process keeping its own configuration straight, and a
+deployment that says "off" where it should say "on" has told it the opposite
+of the truth. Where that must not show every tenant either, the warehouse is
+what holds: the connection logs in as a role the policy shows *no* tenant to
+(``SNOWFLAKE_ROLE``, the login role), and the role that sees every tenant is a
+second one (``TENANT_INTERNAL_ROLE``) that only an internal analyst's query
+switches to, as a customer's switches to theirs. Whatever this process then
+gets wrong, a query nobody switched a role for returns no rows.
 """
 
 import dataclasses
@@ -185,16 +194,16 @@ NOT_CONFIGURED = (
 
 @dataclasses.dataclass(frozen=True)
 class TenantAccess:
-    #: The service connection's own role: cross-tenant, and what the audit log
-    #: and every other write run as. None where the warehouse has no role in
-    #: its connection (local PostgreSQL).
+    #: The role an internal analyst's queries run as: cross-tenant. The
+    #: service connection's own unless ``login_role`` is set. None where the
+    #: warehouse has no role in its connection (local PostgreSQL).
     internal_role: str | None
     #: Sign-in login -> the role that user's queries run as.
     user_roles: T.Mapping[str, str] = dataclasses.field(default_factory=dict)
     #: The role for a user the map does not name. None refuses their queries.
     default_role: str | None = None
-    #: Logins that run as the connection's own role in a scoped deployment.
-    #: The only way to it: the map cannot name ``internal_role``.
+    #: Logins that run as ``internal_role`` in a scoped deployment. The only
+    #: way to it: the map cannot name ``internal_role``.
     internal_users: frozenset[str] = frozenset()
     #: Per-user scope was configured, whatever the map holds right now. Set
     #: when a role table is named: a table that cannot be read yet (or is
@@ -211,6 +220,31 @@ class TenantAccess:
     #: ``internal_role``, none is a role the map can hand out. SYSTEM_ROLES
     #: are refused whether or not they are listed.
     cross_tenant_roles: frozenset[str] = frozenset()
+    #: The connection's own role, where that is not ``internal_role``
+    #: (TENANT_INTERNAL_ROLE is set): one the row access policy shows no
+    #: tenant to. An internal analyst's query then switches role like anyone
+    #: else's, and a query nothing switched a role for sees no rows.
+    login_role: str | None = None
+
+    @property
+    def connection_role(self) -> str | None:
+        """What the session logs in as, and is put back to after a query ran as another role."""
+        return self.login_role or self.internal_role
+
+    @property
+    def internal_run_as(self) -> dict:
+        """
+        ``fetch_rows`` keyword arguments for a read that has no user and needs
+        every tenant (a reference value, the count a role is compared with):
+        nothing where the connection already is the internal role.
+        """
+        if self.login_role is None:
+            return {}
+        return dict(role=self.internal_role, restore_role=self.login_role)
+
+    @property
+    def internal_role_label(self) -> str:
+        return "service role" if self.login_role is None else "internal analysts' role"
 
     def cross_tenant(self, role: str | None) -> bool:
         """``role`` sees every tenant by the policy's own list, the service role apart."""
@@ -233,8 +267,8 @@ class TenantAccess:
         if not self.enabled:
             return RoleDecision(role=None, switch=False, refused=NOT_CONFIGURED)
         if user_id and user_id in self.internal_users:
-            # The connection already is the internal role: nothing to switch.
-            return RoleDecision(role=self.internal_role, switch=False)
+            # Nothing to switch where the connection already is the internal role.
+            return RoleDecision(role=self.internal_role, switch=self.login_role is not None, internal=True)
         role = self.user_roles.get(user_id or "", self.default_role)
         if role is None:
             return RoleDecision(
@@ -248,8 +282,8 @@ class TenantAccess:
                 role=None,
                 switch=False,
                 refused=(
-                    f"user {user_id or 'anonymous'!r} is mapped to the service role {role}, which "
-                    "sees every tenant; internal analysts are named in TENANT_INTERNAL_USERS"
+                    f"user {user_id or 'anonymous'!r} is mapped to the {self.internal_role_label} {role}, "
+                    "which sees every tenant; internal analysts are named in TENANT_INTERNAL_USERS"
                 ),
             )
         if self.cross_tenant(role):
@@ -272,3 +306,6 @@ class RoleDecision:
     switch: bool
     #: Why the query may not run at all, else None.
     refused: str | None = None
+    #: The user is a named internal analyst: ``role`` sees every tenant and is
+    #: meant to, so it is not asked what it sees.
+    internal: bool = False

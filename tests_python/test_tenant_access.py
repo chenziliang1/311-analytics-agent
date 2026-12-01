@@ -69,6 +69,29 @@ def test_an_internal_user_runs_as_the_connection_with_no_switch():
     # Naming the analysts scopes everyone else: with no map for them, refused.
     assert access.role_for("ada").refused and access.role_for(None).refused
     assert access.role_for("Bo").refused  # logins are matched as written, like the map
+    assert decision.internal and access.connection_role == "SHOP_RO" and access.internal_run_as == {}
+
+
+def test_with_a_login_role_an_internal_user_switches_to_the_analysts_role():
+    """The connection sees no tenant, so seeing every tenant is a switch like any other user's."""
+    access = TenantAccess(internal_role="SHOP_ANALYST", login_role="SHOP_LOGIN", internal_users=frozenset({"bo"}))
+    decision = access.role_for("bo")
+    assert (decision.role, decision.switch, decision.internal, decision.refused) == ("SHOP_ANALYST", True, True, None)
+    assert access.connection_role == "SHOP_LOGIN"
+    assert access.internal_run_as == dict(role="SHOP_ANALYST", restore_role="SHOP_LOGIN")
+    # Being named is still the one way to it.
+    assert access.role_for("ada").refused and access.role_for(None).refused
+
+
+def test_with_a_login_role_the_map_cannot_hand_out_the_analysts_role():
+    access = TenantAccess(
+        internal_role="SHOP_ANALYST", login_role="SHOP_LOGIN",
+        user_roles={"mallory": "shop_analyst", "ada": "SHOP_PLANT_NORTH"},
+    )
+    refused = access.role_for("mallory")
+    assert refused.role is None and "internal analysts' role shop_analyst" in refused.refused
+    ada = access.role_for("ada")
+    assert (ada.role, ada.switch, ada.internal) == ("SHOP_PLANT_NORTH", True, False)
 
 
 @pytest.mark.parametrize("role", ["SHOP_RO", "shop_ro", "Shop_Ro"])

@@ -54,6 +54,9 @@ class WarehouseDeps:
     #: first query runs as it (tenant_check.RoleVerifier). The map checks the
     #: role's name; this is where the warehouse is asked what the role sees.
     verify_role: T.Callable[[str], str | None] = lambda role: None
+    #: Why a deployment that says TENANT_SCOPE=off may not run a query, or
+    #: None: its connection has to see a tenant (tenant_check.UnscopedCheck).
+    verify_unscoped: T.Callable[[], str | None] = lambda: None
     #: Compile a plain metric question from the semantic layer instead of
     #: asking the writer (semantic_layer.fast_path). Off until the eval says
     #: the gate is right.
@@ -121,9 +124,9 @@ def role_table_source(engine: sa.Engine, table: str) -> T.Callable[[], list[tupl
     """
     Reads ``(login, role_name)`` rows from ``table`` for a RoleDirectory.
 
-    Read as the service connection's own role, which the loader grants SELECT
-    on the table: the map is consulted before any role switch, so it cannot
-    depend on one.
+    Read as the service connection's own role (the login role, where there is
+    one), which the loader grants SELECT on the table: the map is consulted
+    before any role switch, so it cannot depend on one.
     """
     from .. import sql_utils
     from ..tenant_access import check_table_name
@@ -205,18 +208,24 @@ def run_as_for(deps: WarehouseDeps, user_id: str | None) -> tuple[dict, str | No
     Decided before any SQL is written, by the tenant access configuration,
     whether the warehouse can switch roles at all, and what the warehouse
     says the role sees; a user whose queries would have to run unscoped, or
-    as a role that is not scoped, is refused instead.
+    as a role that is not scoped, is refused instead. So is everyone in a
+    deployment that says nobody is scoped while its connection sees no tenant.
     """
     decision = deps.tenant_access.role_for(user_id)
     if decision.refused:
         return {}, decision.refused
+    if deps.tenant_access.unscoped:
+        return {}, deps.verify_unscoped()
     if not decision.switch:
         return {}, None
-    run_as = dict(role=decision.role, restore_role=deps.tenant_access.internal_role)
+    run_as = dict(role=decision.role, restore_role=deps.tenant_access.connection_role)
     try:
         role_statements(deps.engine.dialect.name, **run_as)
     except ValueError as e:
         return {}, str(e)
+    if decision.internal:
+        # A named analyst, as the role that is meant to see every tenant.
+        return run_as, None
     refused = deps.verify_role(decision.role)
     if refused:
         return {}, refused

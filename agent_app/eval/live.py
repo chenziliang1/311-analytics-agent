@@ -128,8 +128,14 @@ def db_reference():  # pragma: no cover - needs the database
         # References are PostgreSQL; on Snowflake they get the same
         # translation as the agent's queries, so a translation bug cannot
         # make the agent look right or wrong on its own.
+        # As the role that sees every tenant: where the connection logs in
+        # as a role that sees none, a reference read as it would be empty.
         result = fetch_rows(
-            one.engine, transpile_sql(sql, one.sql_dialect), max_rows=500, timeout_seconds=120
+            one.engine,
+            transpile_sql(sql, one.sql_dialect),
+            max_rows=500,
+            timeout_seconds=120,
+            **one.config.tenant_access.internal_run_as,
         )
         if result.error:
             raise RuntimeError(f"reference query failed: {result.error}")

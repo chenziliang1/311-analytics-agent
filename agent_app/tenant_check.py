@@ -26,6 +26,14 @@ answer is a few minutes old, it asks that one role and refuses the user if
 the role cannot be taken, sees nothing, or sees everything. Not at startup:
 a role table changes while the process runs, and one bad row should cost
 that row's users their answers, not everyone theirs.
+
+Where the connection logs in as a role of its own (TENANT_INTERNAL_ROLE is
+set), "the service role" below is the internal analysts' role, switched to for
+the count, and the login role is asked too: it is there to see no tenant, and
+``check-tenant-roles`` fails if it sees one. :class:`UnscopedCheck` is the
+other end of the same arrangement: a deployment that says TENANT_SCOPE=off
+against such a warehouse is refused instead of answering "no rows" to
+everything.
 """
 
 import dataclasses
@@ -102,14 +110,22 @@ class TenantRoleReport:
     #: Logins that run as the service role (TENANT_INTERNAL_USERS): listed so
     #: whoever reads the report sees who has every tenant, not asked anything.
     internal_users: list[str] = dataclasses.field(default_factory=list)
+    #: What the connection's own role sees where it is not the internal role
+    #: (TenantAccess.login_role). Anything but nothing is a failure: it is
+    #: what a query runs as when no role was switched to.
+    login_sees: Seen | None = None
 
     @property
     def problems(self) -> list[RoleCheck]:
         return [c for c in self.checks if c.problem]
 
     @property
+    def login_role_sees_a_tenant(self) -> bool:
+        return self.login_sees is not None and (self.login_sees.tenants > 0 or self.login_sees.in_requests > 0)
+
+    @property
     def ok(self) -> bool:
-        return self.error is None and not self.problems
+        return self.error is None and not self.problems and not self.login_role_sees_a_tenant
 
 
 def _count(engine, **run_as) -> tuple[Seen | None, str | None]:
@@ -131,7 +147,8 @@ def check_tenant_roles(engine, access: TenantAccess) -> TenantRoleReport:
     how many tenants it sees, and compare it with the service role.
 
     Each role is asked the way :func:`~agent_app.mcp_server.warehouse.run_as_for`
-    would run a user's query: switched to, and back to the internal role after.
+    would run a user's query: switched to, and back to the connection's own
+    role after.
     """
     if access.unscoped:
         return TenantRoleReport(enabled=False, unscoped=True)
@@ -143,9 +160,14 @@ def check_tenant_roles(engine, access: TenantAccess) -> TenantRoleReport:
     if access.default_role is not None:
         logins.setdefault(access.default_role, []).append("(default)")
 
-    service, error = _count(engine)
+    service, error = _count(engine, **access.internal_run_as)
     if error:
-        return TenantRoleReport(enabled=True, error=f"the service role's own count failed: {error}")
+        return TenantRoleReport(enabled=True, error=f"the {access.internal_role_label}'s own count failed: {error}")
+    login_sees = None
+    if access.login_role is not None:
+        login_sees, error = _count(engine)
+        if error:
+            return TenantRoleReport(enabled=True, error=f"the login role's count failed: {error}")
     checks = []
     for role, names in logins.items():
         if same_role(role, access.internal_role) or access.cross_tenant(role):
@@ -153,7 +175,7 @@ def check_tenant_roles(engine, access: TenantAccess) -> TenantRoleReport:
             outcome = SERVICE_ROLE if same_role(role, access.internal_role) else CROSS_TENANT_ROLE
             checks.append(RoleCheck(role, names, outcome, problem=True))
             continue
-        seen, error = _count(engine, role=role, restore_role=access.internal_role)
+        seen, error = _count(engine, role=role, restore_role=access.connection_role)
         if error:
             check = RoleCheck(role, names, CANNOT_TAKE, error=error, problem=True)
         elif seen.tenants == 0:
@@ -164,7 +186,11 @@ def check_tenant_roles(engine, access: TenantAccess) -> TenantRoleReport:
             check = RoleCheck(role, names, OK, tenants=seen.tenants)
         checks.append(check)
     return TenantRoleReport(
-        enabled=True, service_tenants=service.tenants, checks=checks, internal_users=sorted(access.internal_users)
+        enabled=True,
+        service_tenants=service.tenants,
+        checks=checks,
+        internal_users=sorted(access.internal_users),
+        login_sees=login_sees,
     )
 
 
@@ -186,18 +212,25 @@ class RoleVerifier:
 
     And one it does not look for: a role that sees more tenants than it
     should and fewer than all. See the module docstring.
+
+    :param connection_role: What the session is put back to after each count.
+    :param reference_run_as: How the count every role is compared with is
+        taken, where the connection's own role is not the one that sees every
+        tenant (``TenantAccess.internal_run_as``).
     """
 
     def __init__(
         self,
         engine,
-        internal_role: str | None,
+        connection_role: str | None,
         ttl_seconds: float = 300.0,
         clock: T.Callable[[], float] = time.monotonic,
         on_error: T.Callable[[str], None] | None = None,
+        reference_run_as: dict | None = None,
     ):
         self._engine = engine
-        self._internal_role = internal_role
+        self._connection_role = connection_role
+        self._reference_run_as = dict(reference_run_as or {})
         self._ttl = ttl_seconds
         self._clock = clock
         self._on_error = on_error
@@ -220,14 +253,14 @@ class RoleVerifier:
         if self._fresh(kept, now):
             return kept[1]
         if not self._fresh(self._service, now):
-            service, error = _count(self._engine)
+            service, error = _count(self._engine, **self._reference_run_as)
             if error:
                 return self._failed("tenant scope could not be verified in the warehouse", error)
             self._service = (now, service)
         service = self._service[1]
         if service.tenants == 0:
             return None
-        seen, error = _count(self._engine, role=role, restore_role=self._internal_role)
+        seen, error = _count(self._engine, role=role, restore_role=self._connection_role)
         if error:
             return self._failed(f"the warehouse role {role} could not be used", error)
         if seen.tenants == 0:
@@ -240,7 +273,61 @@ class RoleVerifier:
         return verdict
 
 
-def render(report: TenantRoleReport, internal_role: str | None = None) -> str:
+#: What an unscoped deployment is told when its connection sees no tenant.
+SEES_NO_TENANT = (
+    "this deployment says TENANT_SCOPE=off, but its warehouse role sees no tenant: either "
+    "nothing is loaded, or this warehouse scopes its users and the setting is wrong here "
+    "(TENANT_SCOPE=on, with TENANT_INTERNAL_ROLE and a map)"
+)
+
+
+class UnscopedCheck:
+    """
+    ``check()``: why a deployment that says TENANT_SCOPE=off may not run a
+    query, or None.
+
+    "off" runs every user as the connection's own role, which is right where
+    that role sees every tenant. Where the connection logs in as a role that
+    sees none, "off" is a mistake the warehouse has already made harmless,
+    and every answer would be "no rows matched" with nothing to say why.
+    Asked once: a connection that sees a tenant is kept for the life of the
+    process, one that sees none for ``ttl_seconds``, and a count that failed
+    is not kept and is refused.
+    """
+
+    def __init__(
+        self,
+        engine,
+        ttl_seconds: float = 300.0,
+        clock: T.Callable[[], float] = time.monotonic,
+        on_error: T.Callable[[str], None] | None = None,
+    ):
+        self._engine = engine
+        self._ttl = ttl_seconds
+        self._clock = clock
+        self._on_error = on_error
+        self._sees_a_tenant = False
+        self._refused_at: float | None = None
+
+    def __call__(self) -> str | None:
+        if self._sees_a_tenant:
+            return None
+        now = self._clock()
+        if self._refused_at is not None and now - self._refused_at < self._ttl:
+            return SEES_NO_TENANT
+        seen, error = _count(self._engine)
+        if error:
+            if self._on_error is not None:
+                self._on_error(f"tenant scope could not be verified in the warehouse: {error}")
+            return "tenant scope could not be verified in the warehouse"
+        if seen.tenants == 0 and seen.in_requests == 0:
+            self._refused_at = now
+            return SEES_NO_TENANT
+        self._sees_a_tenant = True
+        return None
+
+
+def render(report: TenantRoleReport, internal_role: str | None = None, login_role: str | None = None) -> str:
     if report.unscoped:
         return "Tenant scoping is off (TENANT_SCOPE=off): every user runs as the service role. Nothing to check."
     if not report.enabled:
@@ -248,7 +335,17 @@ def render(report: TenantRoleReport, internal_role: str | None = None) -> str:
     if report.service_tenants is None:
         return f"FAIL  {report.error}"
     who = internal_role or "the connection's own"
-    lines = [f"The service role ({who}) sees {report.service_tenants} tenants."]
+    label = "service role" if report.login_sees is None else "internal analysts' role"
+    lines = [f"The {label} ({who}) sees {report.service_tenants} tenants."]
+    login = login_role or "the connection's own"
+    if report.login_role_sees_a_tenant:
+        lines.append(
+            f"  FAIL  the login role ({login}) sees {report.login_sees.tenants} tenants "
+            f"({report.login_sees.in_requests} among the requests): it is there to see none, and it is "
+            "what a query runs as when no role was switched to"
+        )
+    elif report.login_sees is not None:
+        lines.append(f"  ok    the login role ({login}) sees no tenant")
     if report.internal_users:
         lines.append(f"  Run as it, seeing every tenant (TENANT_INTERNAL_USERS): {', '.join(report.internal_users)}")
     for c in report.checks:
@@ -266,6 +363,6 @@ def render(report: TenantRoleReport, internal_role: str | None = None) -> str:
         else:
             detail = f"ok, {c.tenants} tenant{'s' if c.tenants != 1 else ''}"
         lines.append(f"  {mark}  {c.role:28s} {detail}  [{', '.join(c.logins)}]")
-    problems = len(report.problems)
+    problems = len(report.problems) + report.login_role_sees_a_tenant
     lines.append(f"\n{problems} problem{'s' if problems != 1 else ''}." if problems else "\nEvery role checks out.")
     return "\n".join(lines)

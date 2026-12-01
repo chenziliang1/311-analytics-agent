@@ -86,6 +86,33 @@ def default_deps() -> WarehouseDeps:  # pragma: no cover - needs a database and 
         return _build_default_deps()
 
 
+def tenant_checks(engine, tenant_access, on_error=None):
+    """
+    What the warehouse is asked before a query runs, as ``(verify_role,
+    verify_unscoped)`` for :class:`WarehouseDeps`.
+
+    In a scoped deployment, what the role a user's query switches to sees. In
+    one that says nobody is scoped (TENANT_SCOPE=off), whether its connection
+    sees a tenant at all: in a warehouse whose login role sees none, "off" is
+    the wrong setting and not a reason to answer every question with no rows.
+    Only where the connection has a role; PostgreSQL has no policy to ask.
+    """
+    from ..tenant_check import RoleVerifier, UnscopedCheck
+
+    verify_role = lambda role: None  # noqa: E731
+    verify_unscoped = lambda: None  # noqa: E731
+    if tenant_access.enabled:
+        verify_role = RoleVerifier(
+            engine,
+            tenant_access.connection_role,
+            on_error=on_error and (lambda e: on_error(f"role check failed: {e}")),
+            reference_run_as=tenant_access.internal_run_as,
+        )
+    elif tenant_access.unscoped and tenant_access.connection_role is not None:
+        verify_unscoped = UnscopedCheck(engine, on_error=on_error)
+    return verify_role, verify_unscoped
+
+
 @functools.cache
 def _build_default_deps() -> WarehouseDeps:  # pragma: no cover - needs a database and a model
     import sqlalchemy as sa
@@ -124,17 +151,11 @@ def _build_default_deps() -> WarehouseDeps:  # pragma: no cover - needs a databa
             ),
         )
 
-    verify_role = lambda role: None  # noqa: E731
-    if tenant_access.enabled:
-        import sys
+    import sys
 
-        from ..tenant_check import RoleVerifier
-
-        verify_role = RoleVerifier(
-            one.engine,
-            tenant_access.internal_role,
-            on_error=lambda e: print(f"[TenantAccess] role check failed: {e}", file=sys.stderr),
-        )
+    verify_role, verify_unscoped = tenant_checks(
+        one.engine, tenant_access, on_error=lambda e: print(f"[TenantAccess] {e}", file=sys.stderr)
+    )
 
     switches = lambda: NO_SWITCHES  # noqa: E731
     if one.config.switch_table:
@@ -160,6 +181,7 @@ def _build_default_deps() -> WarehouseDeps:  # pragma: no cover - needs a databa
         target_dialect=one.sql_dialect,
         tenant_access=tenant_access,
         verify_role=verify_role,
+        verify_unscoped=verify_unscoped,
         fast_path=one.config.fast_path,
         writer=model_writer(
             one.sql_writer_model,
@@ -197,6 +219,9 @@ def warm_up(deps_factory=default_deps) -> threading.Thread:
             with deps.engine.connect() as conn:
                 # Wakes a suspended Snowflake warehouse too.
                 conn.exec_driver_sql("SELECT 1")
+            # Asked once per process where scope is off; here, so the first
+            # question does not wait for it.
+            deps.verify_unscoped()
         except Exception as e:  # pragma: no cover - reported by the first call
             logging.getLogger(__name__).warning("warm-up failed: %s: %s", type(e).__name__, e)
 

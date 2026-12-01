@@ -238,7 +238,9 @@ def step_secure(conn) -> None:
     # The roles named here see every tenant, so the agent maps no user to one:
     # CITYPULSE_RO is its own, the rest are TENANT_CROSS_TENANT_ROLES in
     # .env.defaults. A role added here goes there too (a test compares them).
-    body = f"""CURRENT_ROLE() IN ('CITYPULSE_RO', 'CITYPULSE_LOADER', 'SYSADMIN', 'ACCOUNTADMIN')
+    # CITYPULSE_ANALYST is the internal analysts' role where the agent logs in
+    # as CITYPULSE_LOGIN (scoped.py); that role is not here, and must not be.
+    body = f"""CURRENT_ROLE() IN ('CITYPULSE_RO', 'CITYPULSE_ANALYST', 'CITYPULSE_LOADER', 'SYSADMIN', 'ACCOUNTADMIN')
         OR EXISTS (
             SELECT 1 FROM {DATABASE}.CITYPULSE_AUDIT.TENANT_ROLE_ACCESS a
             WHERE a.role_name = CURRENT_ROLE() AND a.tenant_id = tenant_id
