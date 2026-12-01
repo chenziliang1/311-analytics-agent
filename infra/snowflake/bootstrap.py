@@ -1,7 +1,7 @@
 # -*- coding: utf-8 -*-
 
 """
-Generate the two service users' key pairs and render the one-time admin SQL.
+Generate the service users' key pairs and render the one-time admin SQL.
 
     .venv/bin/python infra/snowflake/bootstrap.py
 
@@ -9,6 +9,11 @@ Private keys go to ~/.snowflake/citypulse/ (mode 600) and are never printed;
 an existing key is reused, so running this twice does not invalidate a user.
 The rendered SQL lands in tmp/ (gitignored) because it is account specific;
 paste it into a Snowsight worksheet and run it as ACCOUNTADMIN.
+
+Two files: snowflake_bootstrap.sql sets up a new account, and
+snowflake_audit_writer.sql adds the audit writer (its role and user, and
+secondary roles off for the agent's user) to an account set up before it
+existed.
 """
 
 import os
@@ -20,7 +25,12 @@ from cryptography.hazmat.primitives.asymmetric import rsa
 HERE = Path(__file__).resolve().parent
 REPO = HERE.parents[1]
 KEY_DIR = Path.home() / ".snowflake" / "citypulse"
-USERS = {"LOADER": "loader", "RO": "ro"}
+USERS = {"LOADER": "loader", "RO": "ro", "AUDIT": "audit"}
+#: Template -> the rendered file in tmp/.
+TEMPLATES = {
+    "bootstrap.sql.template": "snowflake_bootstrap.sql",
+    "audit_writer.sql.template": "snowflake_audit_writer.sql",
+}
 
 
 def private_key_path(name: str) -> Path:
@@ -53,14 +63,16 @@ def ensure_key(name: str) -> str:
 
 
 def main() -> None:
-    sql = (HERE / "bootstrap.sql.template").read_text(encoding="utf-8")
-    for placeholder, name in USERS.items():
-        sql = sql.replace(f"{{{{{placeholder}_PUBLIC_KEY}}}}", ensure_key(name))
-    out = REPO / "tmp" / "snowflake_bootstrap.sql"
-    out.parent.mkdir(parents=True, exist_ok=True)
-    out.write_text(sql, encoding="utf-8")
+    keys = {placeholder: ensure_key(name) for placeholder, name in USERS.items()}
     print(f"Private keys: {KEY_DIR} (mode 600, not printed)")
-    print(f"Admin SQL:    {out}")
+    for template, rendered in TEMPLATES.items():
+        sql = (HERE / template).read_text(encoding="utf-8")
+        for placeholder, key in keys.items():
+            sql = sql.replace(f"{{{{{placeholder}_PUBLIC_KEY}}}}", key)
+        out = REPO / "tmp" / rendered
+        out.parent.mkdir(parents=True, exist_ok=True)
+        out.write_text(sql, encoding="utf-8")
+        print(f"Admin SQL:    {out}")
 
 
 if __name__ == "__main__":

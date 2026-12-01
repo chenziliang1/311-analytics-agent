@@ -19,6 +19,7 @@ step with it.
     agent-app check-content
     agent-app check-content --retired "patient,bed,ward"
     agent-app check-tenant-roles
+    agent-app check-audit-role
     agent-app test-db-conn
     agent-app print-db-schema
 """
@@ -225,6 +226,33 @@ class Cli:
         for e in table_errors:
             print(f"FAIL  {e}; only TENANT_ROLE_MAP and the default were checked")
         raise SystemExit(0 if report.ok and not table_errors else 1)
+
+    def check_audit_role(self) -> None:
+        """
+        Try, on the agent's own connections, what each role may do to the
+        audit tables: the query role should be refused an INSERT once
+        SNOWFLAKE_AUDIT_ROLE is set, the audit role should manage one and be
+        refused a read of the data, and neither session should have secondary
+        roles on.
+
+        Every INSERT it tries is rolled back. Without SNOWFLAKE_AUDIT_ROLE it
+        reports that the query role writes its own audit rows, and fails only
+        on secondary roles or a write that does not work.
+        """
+        from agent_app.api import one
+        from agent_app.audit_check import check_audit_role, render
+
+        c = one.config
+        if c.warehouse != "snowflake":
+            print("The audit tables live in Snowflake and WAREHOUSE is not snowflake: nothing to check.")
+            raise SystemExit(0)
+        report = check_audit_role(
+            one.engine,
+            one.audit_engine if c.snowflake_audit_role else None,
+            f"{one.warehouse_schema}.service_requests",
+        )
+        print(render(report))
+        raise SystemExit(0 if report.ok else 1)
 
     def test_db_conn(self) -> None:
         """
@@ -474,6 +502,11 @@ class Cli:
                 if c.snowflake_private_key_path else None
             )
             db["SNOWFLAKE_PRIVATE_KEY"] = key
+            if c.snowflake_audit_private_key or c.snowflake_audit_private_key_path:
+                # The audit user's key, when the audit writes have a user of their own.
+                db["SNOWFLAKE_AUDIT_PRIVATE_KEY"] = c.snowflake_audit_private_key or (
+                    Path(c.snowflake_audit_private_key_path).expanduser().read_text()
+                )
         payloads = {
             llm_secret: {"ANTHROPIC_API_KEY": c.anthropic_api_key},
             db_secret: db,
