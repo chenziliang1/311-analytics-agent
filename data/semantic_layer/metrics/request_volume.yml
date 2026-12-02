@@ -4,7 +4,11 @@ description: Number of service requests created.
 base_table: service_requests sr
 formula: COUNT(*)
 time_column: sr.created_at
-synonyms: [volume, request count, number of requests, how many requests, 请求量]
+# The agent words its question after the table ("how many service requests"),
+# so each phrase is listed both ways: unmatched, the result carries no
+# definition and the answer no citation.
+synonyms: [volume, request count, number of requests, how many requests,
+           service request count, number of service requests, how many service requests, 请求量]
 # Reference: requests created in the trailing 12 months.
 replay:
   time_window: trailing_12m
