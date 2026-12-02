@@ -49,6 +49,9 @@ jobs:
       # the agent's (config picks it), instead of the agent grading itself.
       OPENAI_API_KEY: ${{ secrets.OPENAI_API_KEY }}
       GOOGLE_API_KEY: ${{ secrets.GOOGLE_API_KEY }}
+      # The OpenAI model that judges, when that key is set. Otherwise left to
+      # config: a model id means nothing to another provider.
+      EVAL_JUDGE_MODEL_ID: ${{ secrets.OPENAI_API_KEY != '' && 'gpt-6.2-sol' || '' }}
       SNOWFLAKE_PRIVATE_KEY: ${{ secrets.SNOWFLAKE_PRIVATE_KEY }}
       # The audit writer's: the tools run in this job and log each query.
       # Without it the eval still runs and its audit rows are lost.
