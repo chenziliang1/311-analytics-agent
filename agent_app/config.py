@@ -215,6 +215,10 @@ class Config:
     #: SQL writer's provider and model, flagged by ``judge_is_self_graded``.
     eval_judge_provider: str | None = dataclasses.field(default=None)
     eval_judge_model_id: str | None = dataclasses.field(default=None)
+    #: For a judge that is not the writer's model (that one keeps the
+    #: writer's setting). None leaves the provider's default; reasoning
+    #: models reject any value.
+    eval_judge_temperature: float | None = dataclasses.field(default=0.0)
     # --- Tools ---
     #: Where the MCP server listens. None starts it as a child process over
     #: stdio, which is what local development wants.
@@ -684,6 +688,7 @@ class Config:
             sql_writer_effort=parse_effort(get_env("SQL_WRITER_EFFORT")),
             eval_judge_provider=get_env("EVAL_JUDGE_PROVIDER") or None,
             eval_judge_model_id=get_env("EVAL_JUDGE_MODEL_ID") or None,
+            eval_judge_temperature=parse_temperature(get_env("EVAL_JUDGE_TEMPERATURE")),
             mcp_server_url=get_env("MCP_SERVER_URL") or None,
             mcp_runtime_arn=get_env("MCP_RUNTIME_ARN") or None,
             agentcore_runtime_arn=get_env("AGENTCORE_RUNTIME_ARN") or None,

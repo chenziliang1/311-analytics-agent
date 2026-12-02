@@ -65,6 +65,12 @@ class TestConfig:
         )
         assert config.judge_is_self_graded
 
+    def test_the_judge_has_its_own_temperature(self, monkeypatch):
+        """0 unless told otherwise; "none" sends nothing, for a model that takes none."""
+        assert Config.new_from_env_var().eval_judge_temperature == 0.0
+        monkeypatch.setenv("EVAL_JUDGE_TEMPERATURE", "none")
+        assert Config.new_from_env_var().eval_judge_temperature is None
+
     def test_explicit_judge_is_kept(self):
         config = Config(llm_provider="anthropic", eval_judge_provider=" Anthropic ", openai_api_key="o")
         assert config.eval_judge_provider == "anthropic"
