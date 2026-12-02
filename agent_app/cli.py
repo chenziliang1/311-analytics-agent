@@ -67,6 +67,27 @@ def _model_key_refusal(key: str) -> str | None:
     return None if response.status_code == 200 else f"HTTP {response.status_code}"
 
 
+def _warehouse_login_refusal() -> str | None:  # pragma: no cover - logs in to the warehouse
+    """
+    Why the warehouse turns down a key about to be pushed, or None. Each
+    connection this machine's settings describe is opened once, as its own
+    user with its own key: a key path that still points at another user's
+    key fails here, and not in the deployed runtime's next cold start.
+    """
+    from agent_app.api import one
+
+    connections = [("SNOWFLAKE_USER", lambda: one.engine)]
+    if one.config.snowflake_analyst_user:
+        connections.append(("SNOWFLAKE_ANALYST_USER", lambda: one.internal_engine))
+    for name, engine in connections:
+        try:
+            with engine().connect() as connection:
+                connection.exec_driver_sql("SELECT 1")
+        except Exception as e:
+            return f"{name}'s key did not log in: {type(e).__name__}"
+    return None
+
+
 class Cli:
     """
     Application commands. One public method is one subcommand.
@@ -129,21 +150,36 @@ class Cli:
             case for case in c.load_canary_cases(path_enum.path_canary_yml, registry)
             if not wanted or any(case.id == w or case.id.startswith(w) for w in wanted)
         ]
+        access = one.config.tenant_access
+        visitor = None
         if target == "remote":
             arn = one.config.agentcore_runtime_arn
             if not arn:
                 raise SystemExit("AGENTCORE_RUNTIME_ARN is not set; nothing to ask. Use --target local to run the agent here.")
-            ask = c.remote_ask(one.bedrock_agentcore_client(), arn)
+            client = one.bedrock_agentcore_client()
+            ask = c.remote_ask(client, arn)
+            if any(case.visitor_role for case in selected):
+                visitor = c.Visitor(
+                    ask=c.remote_ask(client, arn, user=c.VISITOR_USER),
+                    sees=c.compiled_sees(
+                        one.internal_engine, one.engine, registry, one.sql_dialect,
+                        access.internal_run_as, access.connection_role,
+                    ),
+                )
         elif target == "local":
             self._may_ask_as_the_eval_login()
             ask = c.local_ask()
+            # The agent in this process answers one login, the eval's. Who a
+            # visitor is answered as is a deployment's to say.
+            left_out = [case.id for case in selected if case.visitor_role]
+            if left_out:
+                print(f"Left out, a visitor's questions are asked of a deployment: {', '.join(left_out)}")
+                selected = [case for case in selected if not case.visitor_role]
         else:
             raise SystemExit(f"--target must be remote or local, not {target!r}")
         print(f"Canary: {len(selected)} questions to the {target} agent\n")
-        reference = c.compiled_reference(
-            one.internal_engine, registry, one.sql_dialect, one.config.tenant_access.internal_run_as
-        )
-        results = c.run(selected, ask, reference)
+        reference = c.compiled_reference(one.internal_engine, registry, one.sql_dialect, access.internal_run_as)
+        results = c.run(selected, ask, reference, visitor)
         print(c.render(results))
         report = c.summary(results, target)
         print(f"\nReport: {c.write_report(path_enum.dir_canary_reports, report)}")
@@ -245,8 +281,8 @@ class Cli:
         that login role sees any tenant: it is what a query runs as when no
         role was switched to. Where the analysts' role has a user of its own
         (SNOWFLAKE_ANALYST_USER), it fails if the login connection can still
-        take that role. With scoping off (TENANT_SCOPE=off, what infra/app.py
-        deploys) there is no role to ask, and it asks the one thing left: that
+        take that role. With scoping off (TENANT_SCOPE=off, what the evals
+        run with) there is no role to ask, and it asks the one thing left: that
         the connection sees a tenant, since "off" on a login role that sees
         none answers every question with no rows. With nothing configured at
         all it fails, since every query would be refused. Read-only.
@@ -290,7 +326,8 @@ class Cli:
         deployment and compare what each is answered: a named internal analyst
         (every tenant), a login mapped to one tenant's role (that tenant, all
         of it, and nothing of another's even when the SQL names it), and a
-        login nothing is mapped for (refused before any SQL is written).
+        login nothing is mapped for (refused before any SQL is written, or,
+        with a TENANT_DEFAULT_ROLE, answered as that role with one tenant).
 
         Through the tool's own function, with the tenant access, role checks,
         guard and connections the tool is served with. A script stands in for
@@ -302,7 +339,7 @@ class Cli:
         TENANT_INTERNAL_USERS="scope-check-analyst".
 
         :param tenant_login: A login mapped to one tenant's role
-            (default scope-check-tenant).
+            (default scope-check-tenant), by name or by the default role.
         :param analyst_login: A login named in TENANT_INTERNAL_USERS
             (default scope-check-analyst).
         """
@@ -602,8 +639,13 @@ class Cli:
         push is for a database setting. So the model key is tried first, and
         one the API turns down pushes nothing.
 
-        :param check: ``--nocheck`` pushes without trying the model key, for
-            a machine that cannot reach the API.
+        The warehouse keys go under fixed names, and the runtime uses them as
+        the users infra/app.py names. So this machine's settings have to name
+        the same users (a push with a laptop's everyday user would leave the
+        deployment unable to log in), and each key is tried as its user.
+
+        :param check: ``--nocheck`` pushes without trying the model key or
+            the warehouse keys, for a machine that cannot reach them.
         """
         import json
 
@@ -646,6 +688,13 @@ class Cli:
         if missing:
             print(f"Not set on this machine: {', '.join(missing)}. Nothing was pushed.")
             raise SystemExit(1)
+        if c.warehouse == "snowflake":
+            from agent_app.deployment import deployed_scope, not_the_deployments_users
+
+            wrong = not_the_deployments_users(c, deployed_scope()) or (_warehouse_login_refusal() if check else None)
+            if wrong:
+                print(f"Nothing was pushed: {wrong}.")
+                raise SystemExit(1)
         refusal = _model_key_refusal(c.anthropic_api_key) if check else None
         if refusal:
             print(

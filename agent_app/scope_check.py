@@ -13,7 +13,9 @@ role checks, the guard and the connections the tool is served with:
 - a named internal analyst, who has to see every tenant;
 - a login mapped to a tenant's role, who has to see that tenant, all of it,
   and nothing else, also when the SQL names another tenant outright;
-- a login nothing is mapped for, who has to be refused before any SQL exists.
+- a login nothing is mapped for, who has to be refused before any SQL exists,
+  or, where the deployment names a role for such logins (TENANT_DEFAULT_ROLE:
+  a visitor is somebody's customer), answered as that role, with one tenant.
 
 The writer is the one piece replaced. A script stands in for the model and
 returns the SQL each question calls for, including the query a model that did
@@ -23,9 +25,8 @@ the warehouse's boundary and not the model's manners. The audit rows are kept
 here and compared, never written.
 
 Run by hand or on a schedule (``agent-app check-tenant-scope``), against a
-configuration that scopes its users. The demo deployment scopes nobody
-(TENANT_SCOPE=off), so this is the only place its scoped path is exercised
-against the real warehouse.
+configuration that scopes its users. What the deployed agent then says to a
+visitor, in words, is the canary's to ask (:mod:`agent_app.canary`).
 """
 
 import dataclasses
@@ -166,8 +167,28 @@ def check_tenant_scope(
                                     f"{theirs if theirs is not None else _said(named)}"))
 
     written = script.calls
+    default = deps.tenant_access.default_role
     refused = ask(stranger_login, BY_TENANT, "rows per tenant")
-    if refused.status == "blocked" and not refused.rows and script.calls == written:
+    if default:
+        # The deployment says who a login it does not know is: that role's
+        # one tenant is the answer, and anything wider is the failure.
+        ran_as = audited[-1].get("query_role") if audited else None
+        shown = {str(row[0]): int(row[1]) for row in refused.rows} if refused.status == "ok" else {}
+        whole = len(shown) == 1 and all(per_tenant.get(t) == n for t, n in shown.items())
+        if refused.status != "ok":
+            lines.append(Line(FAIL, f"{stranger_login}, a login nothing is mapped for, was not answered as the "
+                                    f"default role {default}: {_said(refused)}"))
+        elif ran_as != default:
+            lines.append(Line(FAIL, f"{stranger_login}, a login nothing is mapped for, was answered as "
+                                    f"{ran_as or 'no role'}, not the default role {default}"))
+        elif not whole:
+            lines.append(Line(FAIL, f"{stranger_login} (as the default role {default}) sees {len(shown)} tenants, "
+                                    f"or not all of one: {dict(sorted(shown.items())[:3])}"))
+        else:
+            (theirs, n), = shown.items()
+            lines.append(Line(PASS, f"{stranger_login}, a login nothing is mapped for, is answered as the default "
+                                    f"role {default}: one tenant (tenant_id {theirs}) and all {n} of its requests"))
+    elif refused.status == "blocked" and not refused.rows and script.calls == written:
         lines.append(Line(PASS, f"{stranger_login}, a login nothing is mapped for, is refused before any SQL "
                                 f"is written ({(refused.warning or '').rstrip('.')})"))
     elif refused.status == "blocked" and not refused.rows:
@@ -186,11 +207,12 @@ def check_tenant_scope(
                                 f"{len(again.rows)} rows, {_said(again)}"))
 
     asked_as = {(row.get("user_id"), row.get("query_role"), row.get("status")) for row in audited}
-    if (stranger_login, None, "blocked") in asked_as and all(
+    strangers = (stranger_login, default, "ok") if default else (stranger_login, None, "blocked")
+    if strangers in asked_as and all(
         r.get("query_role") == role for r in audited if r.get("user_id") == tenant_login
     ):
-        lines.append(Line(PASS, f"The audit rows name the role each query ran as ({role} for {tenant_login}) "
-                                "and record the refusal"))
+        lines.append(Line(PASS, f"The audit rows name the role each query ran as ({role} for {tenant_login}) and "
+                                + (f"the default role for {stranger_login}" if default else "record the refusal")))
     else:
         lines.append(Line(FAIL, f"The audit rows do not say who ran as what: {sorted(map(str, asked_as))}"))
     lines.append(Line(NOTE, f"{len(audited)} questions through the tool, no model call, nothing written."))

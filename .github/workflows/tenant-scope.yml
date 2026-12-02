@@ -1,15 +1,18 @@
 # Tenant scope against the real warehouse, every morning and on pull requests
-# that change what decides it. The deployed demo scopes nobody
-# (TENANT_SCOPE=off, infra/app.py), and so do the canary and both evals, so
-# without this nothing that runs on its own ever takes the scoped path: the
-# role switch, the row access policy and the refusal of an unmapped login were
-# covered by unit tests and by commands someone had to remember to run.
+# that change what decides it: the role switch, the row access policy, and
+# what a login nothing is mapped for is answered, through the tool's own
+# function and with no model. The evals scope nobody, and the canary asks the
+# deployed agent in words; this is where the boundary itself is tried.
 #
-# Two steps, neither calls a model:
+# Three steps, none calls a model:
 #
 # - `agent-app check-tenant-scope` asks the warehouse tool as three users (an
 #   internal analyst, a login mapped to one tenant's role, a login mapped to
-#   nothing) and compares what each is answered (agent_app/scope_check.py);
+#   nothing, who is refused) and compares what each is answered
+#   (agent_app/scope_check.py);
+# - the same again the way the deployment maps its users (infra/app.py): no
+#   login mapped by name and a default role, so the login mapped to nothing
+#   is a visitor and has to be answered with that role's one tenant;
 # - the tests marked `warehouse`, which the test job in ci.yml skips because
 #   it holds no database credentials.
 #
@@ -18,8 +21,11 @@
 # audit rows to itself, so no audit key is passed. A pull request from a fork
 # is given no secret, so there the job says so and passes.
 #
-# What it does not cover: the deployed runtime's own setting. Production
-# answers as the service role until infra/app.py says otherwise.
+# What it does not cover: the deployed runtime's own connections. It logs in
+# as a user that sees no tenant and keeps the analysts' role on a second
+# user; this job has the query user's key, whose own role sees every tenant.
+# `agent-app check-tenant-roles` and this check, run with the deployment's
+# settings and both keys, are how that arrangement is tried by hand.
 name: tenant-scope
 
 on:
@@ -37,6 +43,7 @@ on:
       - "agent_app/mcp_server/**"
       - "agent_app/one/**"
       - "infra/snowflake/**"
+      - "infra/app.py"
       - "tests_python/test_tenant_scope_warehouse.py"
       - ".env.defaults"
       - "uv.lock"
@@ -83,6 +90,14 @@ jobs:
         run: |
           set -o pipefail
           .venv/bin/agent-app check-tenant-scope 2>&1 | tee scope.log
+      - name: Ask again as the deployment answers a visitor
+        if: always() && steps.secrets.outputs.run == 'true'
+        env:
+          TENANT_ROLE_MAP: ""
+          TENANT_DEFAULT_ROLE: "CITYPULSE_TENANT_DEMO"
+        run: |
+          set -o pipefail
+          .venv/bin/agent-app check-tenant-scope 2>&1 | tee -a scope.log
       - name: The warehouse tests
         if: always() && steps.secrets.outputs.run == 'true'
         run: |

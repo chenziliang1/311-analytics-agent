@@ -25,9 +25,29 @@ env = cdk.Environment(
 )
 
 secrets = SecretsStack(app, "CityPulseSecrets", env=env)
-# "off": the demo's users are all internal and run as the service role. A
-# deployment with customers' users says "on" and has a map (.env.defaults).
-mcp = McpRuntimeStack(app, "CityPulseMcpRuntime", secrets=secrets, tenant_scope="off", env=env)
+# "on": every user is scoped, and the warehouse is what holds it. The tools
+# log in as a role the row access policy shows no tenant to; a visitor, signed
+# in or not, is answered as the demo tenant's role and sees that one city; the
+# logins named as internal see every tenant, on a connection of their own as a
+# user of their own (.env.defaults has each setting's meaning). "canary" is
+# the morning canary's login, whose figures count every tenant. Both users'
+# keys are in the database secret: `agent-app push-secrets`, run with these
+# same settings, before this deploys.
+mcp = McpRuntimeStack(
+    app,
+    "CityPulseMcpRuntime",
+    secrets=secrets,
+    tenant_scope="on",
+    scope_settings={
+        "SNOWFLAKE_USER": "CITYPULSE_SCOPED_SVC",
+        "SNOWFLAKE_ROLE": "CITYPULSE_LOGIN",
+        "TENANT_INTERNAL_ROLE": "CITYPULSE_ANALYST",
+        "SNOWFLAKE_ANALYST_USER": "CITYPULSE_ANALYST_SVC",
+        "TENANT_DEFAULT_ROLE": "CITYPULSE_TENANT_DEMO",
+        "TENANT_INTERNAL_USERS": "canary,chenziliang1",
+    },
+    env=env,
+)
 AgentRuntimeStack(app, "CityPulseAgentRuntime", secrets=secrets, mcp=mcp, env=env)
 # Who is mailed when an alarm trips, or "off". From the environment and not
 # written here: the repository is public. Unset fails the synth.

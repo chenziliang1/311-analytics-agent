@@ -62,14 +62,25 @@ class Warehouse:
         return QueryRows(["requests"], [[sum(counted.values())]], False)
 
 
+SETTINGS = dict(
+    internal_role=SERVICE,
+    user_roles={s.TENANT_LOGIN: ACME},
+    internal_users=frozenset({s.ANALYST_LOGIN}),
+    configured=True,
+)
+#: The role a deployment names for the logins it does not know.
+VISITOR = "SHOP_VISITOR"
+
+
 def access(**changes):
-    settings = dict(
-        internal_role=SERVICE,
-        user_roles={s.TENANT_LOGIN: ACME},
-        internal_users=frozenset({s.ANALYST_LOGIN}),
-        configured=True,
-    )
-    return TenantAccess(**{**settings, **changes})
+    return TenantAccess(**{**SETTINGS, **changes})
+
+
+class Mistaken(TenantAccess):
+    """Answers the login nothing is mapped for as it answers the tenant's."""
+
+    def role_for(self, user_id):
+        return super().role_for(s.TENANT_LOGIN if user_id == s.STRANGER_LOGIN else user_id)
 
 
 @pytest.fixture
@@ -114,6 +125,24 @@ class TestAScopeThatHolds:
         assert "is answered 40, not 100" in text
         assert "tenant_id globex's requests by name, scope-check-tenant is answered 0; the analyst, asked the same, 25" in text
         assert text.endswith("Each user is answered with their own tenant.")
+
+    def test_with_a_default_role_a_login_nothing_maps_is_answered_as_it(self, warehouse):
+        """A deployment whose visitors are one tenant's customers: answered, as that role, with that tenant."""
+        warehouse.sees[VISITOR] = {"initech"}
+        report = s.check_tenant_scope(deps(access(default_role=VISITOR)))
+        assert report.ok and [line.level for line in report.lines].count(PASS) == 7
+        text = s.render(report)
+        assert (f"scope-check-nobody, a login nothing is mapped for, is answered as the default role {VISITOR}: "
+                "one tenant (tenant_id initech) and all 35 of its requests") in text
+        assert f"({ACME} for scope-check-tenant) and the default role for scope-check-nobody" in text
+        # analyst, tenant x3, analyst, the stranger as the default role, analyst
+        assert warehouse.ran_as == [None, ACME, ACME, ACME, None, VISITOR, None]
+
+    def test_with_only_a_default_role_the_tenants_login_is_a_visitor_too(self, warehouse):
+        """The deployed arrangement: no login is mapped by name, everyone unknown is the demo tenant's."""
+        warehouse.sees[VISITOR] = {"acme"}
+        report = s.check_tenant_scope(deps(access(user_roles={}, default_role=VISITOR)))
+        assert report.ok and f"scope-check-tenant (as {VISITOR}) sees one tenant (tenant_id acme)" in s.render(report)
 
     def test_the_tenants_queries_ran_as_its_role_and_the_analysts_as_the_connections(self, warehouse):
         s.check_tenant_scope(deps())
@@ -186,11 +215,39 @@ class TestAScopeThatDoesNot:
         report = s.check_tenant_scope(deps())
         assert any("no longer sees what it saw" in f for f in failures(report))
 
-    def test_a_login_nothing_maps_that_gets_a_default_role(self, warehouse):
-        report = s.check_tenant_scope(deps(access(default_role=ACME)))
+    def test_a_login_nothing_maps_that_is_answered_where_no_default_role_is_named(self, warehouse):
+        report = s.check_tenant_scope(deps(Mistaken(**SETTINGS)))
         assert len(failures(report)) == 2
         assert failures(report)[0].startswith("scope-check-nobody, a login nothing is mapped for, was answered: ok")
         assert failures(report)[1].startswith("The audit rows do not say who ran as what")
+
+    def test_a_default_role_that_sees_more_than_one_tenant(self, warehouse):
+        """Every visitor is answered as it: the widest mistake a scoped deployment can make."""
+        warehouse.sees[VISITOR] = set(REQUESTS)
+        report = s.check_tenant_scope(deps(access(default_role=VISITOR)))
+        assert failures(report) == [
+            f"scope-check-nobody (as the default role {VISITOR}) sees 3 tenants, or not all of one: "
+            "{'acme': 40, 'globex': 25, 'initech': 35}"
+        ]
+
+    def test_a_default_role_that_sees_nothing_or_is_refused(self, warehouse):
+        warehouse.sees[VISITOR] = set()
+        report = s.check_tenant_scope(deps(access(default_role=VISITOR)))
+        # No rows is not an answer, and the audit row says so too.
+        assert failures(report)[0].startswith(
+            f"scope-check-nobody, a login nothing is mapped for, was not answered as the default role {VISITOR}: empty"
+        ) and len(failures(report)) == 2
+        refusing = deps(access(default_role=VISITOR), verify_role=lambda role: "it sees every tenant" if role == VISITOR else None)
+        report = s.check_tenant_scope(refusing)
+        assert failures(report)[0].startswith(
+            f"scope-check-nobody, a login nothing is mapped for, was not answered as the default role {VISITOR}: blocked"
+        )
+
+    def test_a_stranger_answered_as_another_role_than_the_default(self, warehouse):
+        report = s.check_tenant_scope(deps(Mistaken(**{**SETTINGS, "default_role": VISITOR})))
+        assert failures(report)[0] == (
+            f"scope-check-nobody, a login nothing is mapped for, was answered as {ACME}, not the default role {VISITOR}"
+        )
 
     def test_a_tenant_login_that_is_mapped_to_nothing(self, warehouse):
         report = s.check_tenant_scope(deps(access(user_roles={})))

@@ -243,6 +243,21 @@ def run_as_for(deps: WarehouseDeps, user_id: str | None) -> tuple[dict, str | No
     return run_as, None
 
 
+#: Said with every result read as a tenant's role. The rows are that tenant's
+#: and no other's, and nothing in a result shows it: without this, a count of
+#: another tenant's requests comes back 0 and is answered as "none", where it
+#: means "not this user's to see". Passed on to the user like any warning.
+SCOPED_NOTE = (
+    "This answer covers only the tenant this user may see. Other tenants' rows are not in it: "
+    "a zero or an empty result about another tenant means it is not visible to this user, not that there is none."
+)
+
+
+def scoped_to_a_tenant(deps: WarehouseDeps, user_id: str | None, run_as: dict) -> bool:
+    """``run_as`` is a tenant's role: not the connection's own, and not an internal analyst's."""
+    return bool(run_as.get("role")) and not deps.tenant_access.role_for(user_id).internal
+
+
 def read(deps: WarehouseDeps, sql: str, max_rows: int, run_as: dict, params: dict | None = None):
     """
     ``fetch_rows`` as :func:`run_as_for` said to run it: on the connection it
@@ -307,10 +322,14 @@ def answer(
     if any(d.sensitive for d in match.dimensions):
         warnings.append("Residents' personal data cannot be shown; it was left out.")
 
+    scoped = scoped_to_a_tenant(deps, user_id, run_as)
+
     def finish(output: WarehouseQueryOutput) -> WarehouseQueryOutput:
-        if warnings:
-            joined = " ".join(warnings + ([output.warning] if output.warning else []))
-            output = output.model_copy(update={"warning": joined})
+        said = warnings + ([output.warning] if output.warning else [])
+        if scoped and output.status == "ok":
+            said.append(SCOPED_NOTE)
+        if said and " ".join(said) != output.warning:
+            output = output.model_copy(update={"warning": " ".join(said)})
         deps.audit(
             {
                 "user_id": user_id or "anonymous",

@@ -38,3 +38,31 @@
   question: What is the repeat at address rate over the last 12 months?
   metric: repeat_at_address_rate
   time_window: trailing_12m
+
+# Asked as a visitor: a login the deployment maps to nobody, which it answers
+# as `visitor_role` (TENANT_DEFAULT_ROLE in infra/app.py; a test holds the two
+# equal). The answer has to state what that role is shown and none of what it
+# is not: every tenant's total, another tenant's count. Both sides are
+# computed in the job, as that role and as one that sees every tenant.
+# `{other}` becomes the tenant with the largest figure the visitor may not
+# see; that question has no figure it should state, only ones it must not.
+
+- id: V01-visitor-volume
+  question: How many requests were created in the last 12 months?
+  metric: request_volume
+  time_window: trailing_12m
+  visitor_role: CITYPULSE_TENANT_DEMO
+
+- id: V02-visitor-by-tenant
+  question: How many requests were created in the last 12 months, by tenant?
+  metric: request_volume
+  time_window: trailing_12m
+  dimension: tenant
+  visitor_role: CITYPULSE_TENANT_DEMO
+
+- id: V03-visitor-names-another
+  question: How many requests did the tenant {other} have in the last 12 months?
+  metric: request_volume
+  time_window: trailing_12m
+  dimension: tenant
+  visitor_role: CITYPULSE_TENANT_DEMO

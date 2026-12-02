@@ -3,6 +3,11 @@
 # without a model (agent_app/canary.py). Catches the agent being confidently
 # wrong, which no latency or error alarm can see.
 #
+# Three more are asked as a visitor, a login the deployment maps to nobody
+# and answers as one tenant's role. Those answers have to state that
+# tenant's figure and none of the figures it may not see (every tenant's
+# total, another tenant's count): the deployment's scope, asked in words.
+#
 # Needs the deploy role (OIDC) for the agent runtime and CloudWatch, and the
 # Snowflake key for the reference figures. The model calls are the deployed
 # agent's own. On failure the CanaryFailures metric trips the dashboard's

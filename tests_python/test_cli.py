@@ -1,5 +1,7 @@
 # -*- coding: utf-8 -*-
 
+import json
+
 import pytest
 
 from agent_app import cli
@@ -160,6 +162,104 @@ class TestPushSecrets:
         with pytest.raises(SystemExit) as exc:
             cli.Cli().push_secrets()
         assert exc.value.code == 1 and pushed == {}
+
+
+class TestPushSecretsToAScopedDeployment:
+    """
+    The warehouse keys go under fixed names and the runtime uses them as the
+    users infra/app.py names: a laptop's everyday user's key, pushed, is a
+    deployment that cannot log in.
+    """
+
+    @pytest.fixture
+    def pushed(self, monkeypatch, tmp_path):
+        import types
+
+        from agent_app.deployment import deployed_scope
+
+        _, settings = deployed_scope()
+        pushed = {}
+
+        class _Secrets:
+            def put_secret_value(self, SecretId, SecretString):
+                pushed[SecretId] = json.loads(SecretString)
+
+        (tmp_path / "login.p8").write_text("the login user's key")
+        (tmp_path / "analyst.p8").write_text("the analysts' user's key")
+        config = types.SimpleNamespace(
+            db_host="db.example", db_port=5432, db_user="shop", db_pass="pw", db_name="shop",
+            warehouse="snowflake", anthropic_api_key="key-under-test",
+            snowflake_user=settings["SNOWFLAKE_USER"], snowflake_analyst_user=settings["SNOWFLAKE_ANALYST_USER"],
+            snowflake_private_key=None, snowflake_private_key_path=str(tmp_path / "login.p8"),
+            snowflake_audit_private_key=None, snowflake_audit_private_key_path=None,
+            snowflake_analyst_private_key=None, snowflake_analyst_private_key_path=str(tmp_path / "analyst.p8"),
+        )
+        monkeypatch.setattr("agent_app.config.load_env_files", lambda: None)
+        monkeypatch.setattr("agent_app.one.api.one.config", config, raising=False)
+        monkeypatch.setattr(
+            "agent_app.one.api.one.boto_ses", types.SimpleNamespace(client=lambda name: _Secrets()), raising=False
+        )
+        monkeypatch.setattr(cli, "_model_key_refusal", lambda key: None)
+        monkeypatch.setattr(cli, "_warehouse_login_refusal", lambda: None)
+        return pushed
+
+    def test_the_deployments_users_keys_are_pushed(self, pushed, capsys):
+        with pytest.raises(SystemExit) as exc:
+            cli.Cli().push_secrets()
+        assert exc.value.code == 0
+        assert pushed["citypulse/db"]["SNOWFLAKE_PRIVATE_KEY"] == "the login user's key"
+        assert pushed["citypulse/db"]["SNOWFLAKE_ANALYST_PRIVATE_KEY"] == "the analysts' user's key"
+        assert "key" not in capsys.readouterr().out.replace("SNOWFLAKE_PRIVATE_KEY", "").replace(
+            "SNOWFLAKE_ANALYST_PRIVATE_KEY", "").replace("ANTHROPIC_API_KEY", "")
+
+    @pytest.mark.parametrize("setting, mine", [
+        ("snowflake_user", "CITYPULSE_RO_SVC"), ("snowflake_analyst_user", None), ("snowflake_analyst_user", "SOMEONE"),
+    ])
+    def test_another_users_key_is_not_pushed_under_the_deployments_name(self, pushed, capsys, setting, mine):
+        """The everyday push from a laptop whose .env names the demo's query user."""
+        from agent_app.one.api import one
+
+        setattr(one.config, setting, mine)
+        with pytest.raises(SystemExit) as exc:
+            cli.Cli().push_secrets(check=False)
+        assert exc.value.code == 1 and pushed == {}
+        out = capsys.readouterr().out
+        assert "Nothing was pushed" in out and "the key pushed would be another user's" in out
+        assert "SNOWFLAKE_USER=CITYPULSE_SCOPED_SVC" in out and "SNOWFLAKE_ANALYST_USER=CITYPULSE_ANALYST_SVC" in out
+
+    def test_a_key_the_warehouse_turns_down_is_not_pushed(self, pushed, monkeypatch, capsys):
+        """The user is the deployment's and the key path still points at another's."""
+        monkeypatch.setattr(cli, "_warehouse_login_refusal", lambda: "SNOWFLAKE_USER's key did not log in: DatabaseError")
+        with pytest.raises(SystemExit) as exc:
+            cli.Cli().push_secrets()
+        assert exc.value.code == 1 and pushed == {}
+        assert "did not log in" in capsys.readouterr().out
+        # --nocheck is for a machine that cannot reach the warehouse: the names are still held.
+        with pytest.raises(SystemExit) as exc:
+            cli.Cli().push_secrets(check=False)
+        assert exc.value.code == 0 and len(pushed) == 2
+
+    def test_user_names_are_compared_as_the_warehouse_compares_them(self, pushed):
+        from agent_app.one.api import one
+
+        one.config.snowflake_user = one.config.snowflake_user.lower()
+        with pytest.raises(SystemExit) as exc:
+            cli.Cli().push_secrets()
+        assert exc.value.code == 0
+
+
+def test_a_deployment_that_names_no_user_holds_the_push_to_none(tmp_path):
+    import types
+
+    from agent_app.deployment import deployed_scope, not_the_deployments_users
+
+    app = tmp_path / "app.py"
+    app.write_text('McpRuntimeStack(app, "M", secrets=secrets, tenant_scope="off", env=env)\n')
+    assert deployed_scope(app) == ("off", {})
+    assert not_the_deployments_users(types.SimpleNamespace(snowflake_user="ANYONE"), deployed_scope(app)) is None
+    # No repository beside the package: nothing to hold the push to.
+    assert deployed_scope(tmp_path / "missing.py") is None
+    assert not_the_deployments_users(types.SimpleNamespace(), None) is None
 
 
 class TestModelKeyRefusal:
