@@ -62,6 +62,83 @@ _PERCENT_WORD = re.compile(r"\s?(?:percent(?:age)?(?:\s+points?)?|pp|points?)\b"
 _TO_PERCENT = re.compile(r"\s?(?:-|–|—|to)\s?\d[\d,]*(?:\.\d+)?\s?(?:%|percent\b)", re.I)
 
 
+#: Numbers written out, as a question has them: "the last ninety days", "two
+#: hundred and fifty", "a thousand".
+_UNITS = {
+    word: value
+    for value, word in enumerate(
+        "zero one two three four five six seven eight nine ten eleven twelve thirteen fourteen fifteen "
+        "sixteen seventeen eighteen nineteen".split()
+    )
+}
+_TENS = {word: 10 * value for value, word in enumerate("twenty thirty forty fifty sixty seventy eighty ninety".split(), 2)}
+_LARGE = {"thousand": 1e3, "million": 1e6, "billion": 1e9}
+_WORD = "|".join(sorted([*_UNITS, *_TENS, "hundred", *_LARGE], key=len, reverse=True))
+#: A run of them. "thousands of requests" is not one: the word has to end there.
+_SPELLED = re.compile(rf"\b(?:an?\s+)?(?:{_WORD})(?:(?:\s+and\s+|[\s-]+)(?:{_WORD}))*\b", re.I)
+
+
+def _spelled_values(words: T.Sequence[str]) -> list[float]:
+    """
+    The numbers a run of number words spells. Words that cannot go on with
+    the number before them start the next one: "twenty twenty-six" is 20 and
+    26, not 46. An "and" joins only what a hundred or a thousand began:
+    "ninety and one hundred twenty" is two numbers.
+    """
+    out: list[float] = []
+    total, group, last, lowest = 0.0, None, "", None
+
+    def close():
+        nonlocal total, group, last, lowest
+        if group is not None or last == "large":
+            out.append(total + (group or 0))
+        total, group, last, lowest = 0.0, None, "", None
+
+    for word in words:
+        if word == "and":
+            if last not in ("hundred", "large"):
+                close()
+        elif word in _UNITS:
+            value = _UNITS[word]
+            if not (group is None or last == "hundred" or (last == "tens" and 0 < value < 10)):
+                close()
+            group, last = (group or 0) + value, "unit"
+        elif word in _TENS:
+            if not (group is None or last == "hundred"):
+                close()
+            group, last = (group or 0) + _TENS[word], "tens"
+        elif word == "hundred":
+            # "a hundred", "three hundred", "twenty-one hundred".
+            if not (group is None or (0 < group < 100 and last != "hundred")):
+                close()
+            group, last = (group or 1) * 100, "hundred"
+        elif word in _LARGE:
+            size = _LARGE[word]
+            if (group is None and last == "large") or (lowest is not None and size >= lowest):
+                close()
+            total, group, last, lowest = total + (1 if group is None else group) * size, None, "large", size
+    close()
+    return out
+
+
+def _spelled(text: str) -> T.Iterator[tuple[float, bool]]:
+    """
+    Each number ``text`` writes out, and whether as a percentage. "one" on its
+    own is left unread: it is rarely a count ("which one"). So is a size with
+    nothing before it ("a few hundred").
+    """
+    for match in _SPELLED.finditer(text):
+        words = re.findall(r"[a-z]+", match.group(0).lower())
+        counted = words[0] in ("a", "an")
+        if counted:
+            words = words[1:]
+        if len(words) == 1 and (words[0] == "one" or (not counted and (words[0] == "hundred" or words[0] in _LARGE))):
+            continue
+        is_percent = bool(_PERCENT_WORD.match(text, match.end()))
+        for value in _spelled_values(words):
+            yield value, is_percent
+
+
 def _decimals(token: str) -> int:
     digits = token.rstrip("%")
     return len(digits.split(".")[1]) if "." in digits else 0
@@ -106,15 +183,23 @@ _STATED_NUMBERS = 2000
 def stated_numbers(text: str) -> list[float]:
     """
     The numbers a text states, each in every way it can be read: "150K" is
-    150 and 150,000, "20%" is 20 and 0.2. Dates are left out; a year stays.
+    150 and 150,000, "20%" is 20 and 0.2, "ninety" is 90. Dates are left out;
+    a year stays.
     """
     out: dict[float, None] = {}
-    for shown in _shown(_DATE.sub(" ", text or "")):
+    text = _DATE.sub(" ", text or "")
+    for shown in _shown(text):
         out.setdefault(shown.value, None)
         if shown.scale != 1.0:
             out.setdefault(shown.value * shown.scale, None)
         if shown.is_percent:
             out.setdefault(shown.value / 100.0, None)
+        if len(out) >= _STATED_NUMBERS:
+            return list(out)
+    for value, is_percent in _spelled(text):
+        out.setdefault(value, None)
+        if is_percent:
+            out.setdefault(value / 100.0, None)
         if len(out) >= _STATED_NUMBERS:
             break
     return list(out)
@@ -231,7 +316,8 @@ def unsupported_numbers(
     :param tool_values: What the queries returned. A number is accounted for
         when it is one of these or one step of arithmetic on two of them.
     :param question: What the user wrote. Its numbers are theirs, not new,
-        and a share or a difference may be taken against them.
+        written in digits or in words ("the last ninety days"), and a share
+        or a difference may be taken against them.
     :param totals: Totals of the results' columns and rows: accounted for
         themselves, and something a share is taken of.
     :param handed: Other text the agent was given: the SQL, its warnings, the

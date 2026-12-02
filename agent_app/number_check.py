@@ -179,7 +179,8 @@ def correction(numbers: T.Sequence[str]) -> str:
         f"no query result, and are not one step of arithmetic on two returned values: {named}.\n\n"
         "Write the answer to the user's question again, complete, as if for the first time. For each of those "
         "numbers, either run a query that returns it (the warehouse computes totals, shares, averages and "
-        "differences exactly) or leave it out. Keep the [RESULT:...] lines, chart blocks and [KB:...] citations "
+        "differences exactly) or leave it out. A value a query did return is written as it was returned, never as "
+        "more than, less than or nearly that value. Keep the [RESULT:...] lines, chart blocks and [KB:...] citations "
         "that still apply. Do not mention this check or the earlier message."
     )
 
