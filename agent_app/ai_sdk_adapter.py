@@ -244,10 +244,23 @@ def ai_sdk_event_stream_response(events: T.Iterator[str] | T.AsyncIterator[str])
 # Request logging
 # ------------------------------------------------------------------------------
 
-#: Headers replaced with a placeholder before logging. These logs are retained
-#: by the host, so anything that authenticates a caller must not reach them.
-SENSITIVE_HEADERS = frozenset(
-    {"authorization", "proxy-authorization", "cookie", "set-cookie", "x-api-key"}
+#: The headers whose values are logged. These logs are retained by the host,
+#: and the host adds headers of its own to every request: a token the function
+#: signs in to AWS with, the signature of its proxy, the caller's address and
+#: where that is. So the list is of what is known to say nothing about who is
+#: calling or what they hold, and a header nobody has looked at stays out.
+LOGGED_HEADERS = frozenset(
+    {
+        "accept",
+        "accept-encoding",
+        "content-length",
+        "content-type",
+        "host",
+        "user-agent",
+        # The host's id for the request: what its own logs are searched by.
+        "x-vercel-id",
+        "x-vercel-deployment-url",
+    }
 )
 
 REDACTED = "<redacted>"
@@ -263,7 +276,7 @@ async def read_request_body(request: Request) -> dict:
     debug("====== Incoming request")
     debug("------ Request Headers")
     for key, value in request.headers.items():
-        shown = REDACTED if key.lower() in SENSITIVE_HEADERS else value
+        shown = value if key.lower() in LOGGED_HEADERS else REDACTED
         debug(f"{key}: {shown}")
     debug("------ Request Body")
     request_body_data = await request.json()

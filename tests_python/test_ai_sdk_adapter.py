@@ -197,10 +197,44 @@ class TestRequestLogging:
     def test_case_does_not_matter(self, capsys):
         """HTTP header names are case-insensitive; a client may send Authorization."""
         request = StubRequest(
-            headers={"Authorization": "Bearer sk-secret"}, payload={"messages": []}
+            headers={"Authorization": "Bearer sk-secret", "Content-Type": "application/json"},
+            payload={"messages": []},
         )
         asyncio.run(read_request_body(request))
-        assert "sk-secret" not in capsys.readouterr().err
+        err = capsys.readouterr().err
+        assert "sk-secret" not in err
+        assert "application/json" in err
+
+    def test_what_the_host_adds_is_named_and_not_shown(self, capsys):
+        """
+        The host puts its own headers on every request: the token the function
+        signs in to AWS with, its proxy's signature, the caller's address. None
+        was on a list of secrets, and all of them were in the log.
+        """
+        request = StubRequest(
+            headers={
+                "x-vercel-oidc-token": "eyJ0eXAi.token",
+                "x-vercel-proxy-signature": "Bearer 0530fa9d",
+                "forwarded": "for=203.0.113.7;sig=0QmVhcmVy",
+                "x-forwarded-for": "203.0.113.7",
+                "x-real-ip": "203.0.113.7",
+                "x-vercel-ip-city": "Springfield",
+                "x-some-header-added-next-year": "whatever-it-carries",
+                "x-vercel-id": "iad1::abcde-1700000000000-0123456789ab",
+                "user-agent": "curl/8.7.1",
+            },
+            payload={"messages": []},
+        )
+        asyncio.run(read_request_body(request))
+
+        err = capsys.readouterr().err
+        for kept_out in ("eyJ0eXAi", "0530fa9d", "0QmVhcmVy", "203.0.113.7", "Springfield", "whatever-it-carries"):
+            assert kept_out not in err
+        # Its name is still there: that a header came is worth knowing.
+        assert f"x-vercel-oidc-token: {REDACTED}" in err
+        # And what a request is found by in the host's own logs.
+        assert "iad1::abcde-1700000000000-0123456789ab" in err
+        assert "curl/8.7.1" in err
 
 
 def test_earlier_turns_values_come_back_with_the_history():
