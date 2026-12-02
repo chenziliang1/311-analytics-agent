@@ -305,6 +305,11 @@ class Config:
     #: asking the SQL writer (semantic_layer.fast_path). Off by default; the
     #: eval with it on and off decides.
     fast_path: bool = dataclasses.field(default=False)
+    #: What happens to an answer with a number nothing accounts for: ``warn``
+    #: shows it with the numbers listed under it, ``block`` has the agent
+    #: write it again and, failing that, shows the query results instead
+    #: (agent_app.number_check).
+    unverified_numbers: str = dataclasses.field(default="warn")
     #: The warehouse table of operator switches (kill, suspend:<metric>), read
     #: every SWITCH_TTL seconds; see agent_app.switches. None: no switches.
     switch_table: str | None = dataclasses.field(default=None)
@@ -355,6 +360,9 @@ class Config:
         from .tenant_access import SCOPE_OFF, check_role_name, parse_scope
 
         self.tenant_scope = parse_scope(self.tenant_scope)
+        from .number_check import parse_policy
+
+        self.unverified_numbers = parse_policy(self.unverified_numbers)
         self.tenant_internal_users = frozenset(self.tenant_internal_users or ())
         self.tenant_cross_tenant_roles = frozenset(
             check_role_name(role, "TENANT_CROSS_TENANT_ROLES role").upper()
@@ -708,6 +716,7 @@ class Config:
             tenant_cross_tenant_roles=parse_roles(get_env("TENANT_CROSS_TENANT_ROLES"), "TENANT_CROSS_TENANT_ROLES role"),
             tenant_role_table=get_env("TENANT_ROLE_TABLE") or None,
             fast_path=get_env_bool("FAST_PATH"),
+            unverified_numbers=get_env("UNVERIFIED_NUMBERS") or "warn",
             switch_table=get_env("SWITCH_TABLE") or None,
             db_host=get_env("DB_HOST"),
             db_port=get_env_int("DB_PORT"),

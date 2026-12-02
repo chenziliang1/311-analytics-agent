@@ -192,6 +192,7 @@ function statusLabel(site: SiteConfig, status: StatusEvent | null): string {
     read_source: site.chat.status.readSource,
     visualize: site.chat.status.visualize,
     answering: site.chat.status.answering,
+    checking: site.chat.status.checking,
   };
   return labels[status?.phase ?? "thinking"] ?? site.chat.status.thinking;
 }

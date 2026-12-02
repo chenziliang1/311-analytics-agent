@@ -3,13 +3,18 @@
 """
 Which numbers in an answer did no tool ever return?
 
-The cheap half of the hallucination check. A number that no result holds and
-that is not one step of arithmetic on two results is reported; what it cannot
-tell is whether the arithmetic was the right arithmetic, or whether a
-sentence miscounts the rows ("three of them are in Quebec"). So its output is
-evidence handed to the judge, not a verdict.
+The cheap half of the hallucination check. A number is accounted for when a
+result holds it, when it is a total of a result's column or row, when it is
+one step of arithmetic on two of those, or when the agent was handed it in
+words (the question, the SQL, a definition). What is left is reported; what
+this cannot tell is whether the arithmetic was the right arithmetic, or
+whether a sentence miscounts the rows ("three of them are in Quebec"). So in
+the eval its output is evidence handed to the judge, not a verdict; in the
+app it decides whether an answer is shown as written (``number_check``).
 """
 
+import bisect
+import dataclasses
 import re
 import typing as T
 
@@ -24,14 +29,80 @@ _YEAR = re.compile(r"(?:19|20)\d{2}")
 _FENCED_SQL = re.compile(r"```sql.*?```", re.S | re.I)
 
 
+#: What can follow a number and change its size: "150K", "1.2 million".
+_SCALE = re.compile(r"(?:(?P<k>[kK]|\s?thousand)|(?P<m>[mM]|\s?million)|(?P<b>[bB]n?|\s?billion))\b")
+_SCALES = {"k": 1e3, "m": 1e6, "b": 1e9}
+#: A percentage spelled out: "20 percent", "8 percentage points", "8 points".
+_PERCENT_WORD = re.compile(r"\s?(?:percent(?:age)?(?:\s+points?)?|pp|points?)\b", re.I)
+#: The first number of a range that ends in a percentage: "67–68%", "5 to 10 percent".
+_TO_PERCENT = re.compile(r"\s?(?:-|–|—|to)\s?\d[\d,]*(?:\.\d+)?\s?(?:%|percent\b)", re.I)
+
+
 def _decimals(token: str) -> int:
     digits = token.rstrip("%")
     return len(digits.split(".")[1]) if "." in digits else 0
 
 
-def _supported(value: float, decimals: int, is_percent: bool, known: list[float]) -> bool:
+@dataclasses.dataclass(frozen=True)
+class _Shown:
+    """One number as a text writes it."""
+
+    #: The number alone, with its percent sign: what a question's own numbers are compared by.
+    token: str
+    #: With what follows it and changes its size ("150K"): what gets reported.
+    written: str
+    value: float
+    decimals: int
+    is_percent: bool
+    #: 1000 for "150K", else 1. The number is read both ways: as 150, as 150,000.
+    scale: float
+
+
+def _shown(text: str) -> T.Iterator[_Shown]:
+    for match in _NUMBER.finditer(text):
+        token = match.group(0)
+        value = as_number(token.rstrip("%"))
+        if value is None:
+            continue
+        is_percent, scale, end = token.endswith("%"), 1.0, match.end()
+        if not is_percent:
+            sized = _SCALE.match(text, end)
+            if sized:
+                scale, end = _SCALES[sized.lastgroup], sized.end()
+            elif _PERCENT_WORD.match(text, end) or _TO_PERCENT.match(text, end):
+                is_percent = True
+        yield _Shown(token, text[match.start():end], value, _decimals(token), is_percent, scale)
+
+
+#: How many numbers are read out of the text an agent was handed. A prompt
+#: and a few definitions hold a few hundred.
+_STATED_NUMBERS = 2000
+
+
+def stated_numbers(text: str) -> list[float]:
+    """
+    The numbers a text states, each in every way it can be read: "150K" is
+    150 and 150,000, "20%" is 20 and 0.2. Dates are left out; a year stays.
+    """
+    out: dict[float, None] = {}
+    for shown in _shown(_DATE.sub(" ", text or "")):
+        out.setdefault(shown.value, None)
+        if shown.scale != 1.0:
+            out.setdefault(shown.value * shown.scale, None)
+        if shown.is_percent:
+            out.setdefault(shown.value / 100.0, None)
+        if len(out) >= _STATED_NUMBERS:
+            break
+    return list(out)
+
+
+def _half(decimals: int, scale: float = 1.0) -> float:
     # Half a unit in the last shown place, plus float slack.
-    half = 0.5 * 10 ** (-decimals) + 1e-9
+    return 0.5 * 10 ** (-decimals) * scale + 1e-9
+
+
+def _supported(value: float, decimals: int, is_percent: bool, known: T.Iterable[float], scale: float = 1.0) -> bool:
+    half = _half(decimals, scale)
     for k in known:
         for candidate in (k, k * 100.0) if is_percent or decimals else (k,):
             if abs(candidate - value) <= half:
@@ -42,30 +113,50 @@ def _supported(value: float, decimals: int, is_percent: bool, known: list[float]
 #: How many returned values a derived number is looked for among. Pairs are
 #: quadratic; past this, a result is a table nobody does arithmetic on by hand.
 _DERIVATION_VALUES = 200
+#: And how many totals and numbers of the user's own, on top of those.
+_DERIVATION_EXTRAS = 60
 
 
-def _derived(value: float, decimals: int, is_percent: bool, known: list[float]) -> bool:
+class _Derivations:
     """
-    ``value`` is one step of arithmetic on two returned values: a difference,
-    a sum, a ratio, or a share, in units or as a percentage. "3.2 times as
-    many", "20.4 points lower" and "64% of them" are the agent doing its job,
-    not inventing; what is left after this is a number from nowhere.
+    Every number that is one step of arithmetic on two known values: a
+    difference, a sum, a ratio, or a share, in units or as a percentage.
+    "3.2 times as many", "20.4 points lower" and "64% of them" are the agent
+    doing its job, not inventing; what is left after this is a number from
+    nowhere.
+
+    Built once per answer, on the first number that needs it, and sorted: an
+    answer with a dozen numbers then costs a dozen lookups, not a dozen
+    passes over every pair.
     """
-    half = 0.5 * 10 ** (-decimals) + 1e-9
-    values = list(dict.fromkeys(known))[:_DERIVATION_VALUES]
-    scales = (1.0, 100.0) if is_percent or decimals else (1.0,)
-    for i, a in enumerate(values):
-        for b in values[i + 1:]:
-            candidates = [a - b, b - a, a + b]
-            if b:
-                candidates.append(a / b)
-            if a:
-                candidates.append(b / a)
-            for c in candidates:
-                for scale in scales:
-                    if abs(c * scale - value) <= half:
-                        return True
-    return False
+
+    def __init__(self, known: T.Iterable[float], extras: T.Iterable[float] = ()):
+        self._pool = list(dict.fromkeys(known))[:_DERIVATION_VALUES]
+        self._pool += [e for e in list(dict.fromkeys(extras))[:_DERIVATION_EXTRAS] if e not in self._pool]
+        self._sorted: list[float] | None = None
+
+    def _candidates(self) -> list[float]:
+        if self._sorted is None:
+            out = []
+            for i, a in enumerate(self._pool):
+                for b in self._pool[i + 1:]:
+                    out += [a - b, b - a, a + b]
+                    if b:
+                        out.append(a / b)
+                    if a:
+                        out.append(b / a)
+            self._sorted = sorted(out)
+        return self._sorted
+
+    def holds(self, value: float, decimals: int, is_percent: bool, scale: float = 1.0) -> bool:
+        candidates = self._candidates()
+        half = _half(decimals, scale)
+        for unit in (1.0, 100.0) if is_percent or decimals else (1.0,):
+            low, high = sorted(((value - half) / unit, (value + half) / unit))
+            i = bisect.bisect_left(candidates, low)
+            if i < len(candidates) and candidates[i] <= high:
+                return True
+        return False
 
 
 def answer_states(answer: str, value: float, skip_dates: bool = False) -> bool:
@@ -94,34 +185,53 @@ def answer_states(answer: str, value: float, skip_dates: bool = False) -> bool:
     return False
 
 
-def unsupported_numbers(answer: str, tool_values: T.Iterable[T.Any], question: str) -> list[str]:
+def unsupported_numbers(
+    answer: str,
+    tool_values: T.Iterable[T.Any],
+    question: str,
+    totals: T.Iterable[float] = (),
+    handed: str = "",
+    stated: T.Iterable[float] = (),
+) -> list[str]:
     """
-    Numbers shown in ``answer`` that match no tool value up to the rounding
+    Numbers shown in ``answer`` that nothing accounts for, up to the rounding
     they are shown with.
 
     Skipped as never data: anything inside a ```sql block, dates and bare
-    years ("May 2026"), small whole numbers (list sizes, day counts, ranks),
-    and numbers the question itself contains.
+    years ("May 2026"), small whole numbers (list sizes, day counts, ranks).
+
+    :param tool_values: What the queries returned. A number is accounted for
+        when it is one of these or one step of arithmetic on two of them.
+    :param question: What the user wrote. Its numbers are theirs, not new,
+        and a share or a difference may be taken against them.
+    :param totals: Totals of the results' columns and rows: accounted for
+        themselves, and something a share is taken of.
+    :param handed: Other text the agent was given: the SQL, its warnings, the
+        definitions. A number in it is a parameter being restated ("at least
+        500", "-100 to 100"), however it is written there (0.2 for "20%").
+    :param stated: The same, already read out of the text (an earlier turn's).
     """
     known = [n for n in (as_number(v) for v in tool_values) if n is not None]
+    totals = list(totals)
     text = _DATE.sub(" ", _FENCED_SQL.sub(" ", answer))
-    asked = set(_NUMBER.findall(question))
+    asked = set(_NUMBER.findall(question)) | set(_NUMBER.findall(handed))
+    theirs = stated_numbers(question)
+    given = [*known, *totals, *theirs, *stated_numbers(handed), *stated]
+    derivations = _Derivations(known, [*totals, *theirs])
     out = []
-    for token in _NUMBER.findall(text):
-        if token in asked:
+    for shown in _shown(text):
+        if shown.token in asked:
             continue
-        is_percent = token.endswith("%")
-        value = as_number(token.rstrip("%"))
-        if value is None:
+        if shown.decimals == 0 and not shown.is_percent and abs(shown.value) <= 31:
             continue
-        decimals = _decimals(token)
-        if decimals == 0 and not is_percent and abs(value) <= 31:
+        if _YEAR.fullmatch(shown.token):
             continue
-        if _YEAR.fullmatch(token):
+        # As written, then at the size its suffix gives it: "150K" is
+        # accounted for by 150 or by 150,000.
+        readings = [(shown.value, 1.0)] + ([(shown.value * shown.scale, shown.scale)] if shown.scale != 1.0 else [])
+        if any(_supported(v, shown.decimals, shown.is_percent, given, scale) for v, scale in readings):
             continue
-        if _supported(value, decimals, is_percent, known):
+        if any(derivations.holds(v, shown.decimals, shown.is_percent, scale) for v, scale in readings):
             continue
-        if _derived(value, decimals, is_percent, known):
-            continue
-        out.append(token)
+        out.append(shown.written)
     return out

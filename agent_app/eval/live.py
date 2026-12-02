@@ -30,6 +30,20 @@ def _sse_text(body: str) -> str:
     return "".join(parts)
 
 
+def _sse_turn(body: str) -> dict | None:
+    """The ``turn`` data part out of an AI SDK data stream: what the app says about its own answer."""
+    for line in body.splitlines():
+        if not line.startswith("data: "):
+            continue
+        try:
+            event = json.loads(line[6:])
+        except json.JSONDecodeError:
+            continue
+        if isinstance(event, dict) and event.get("type") == "data-turn" and isinstance(event.get("data"), dict):
+            return event["data"]
+    return None
+
+
 def _tool_payload(block: dict) -> dict | None:
     for part in block.get("content", []):
         if isinstance(part.get("json"), dict):
@@ -90,10 +104,19 @@ def app_chat():  # pragma: no cover - drives the real agent
     from api.index import app
 
     client = TestClient(app)
+    # The browser keeps each answer's ``turn`` part and sends it back with
+    # the history: it is how a later turn's numbers are checked against what
+    # earlier queries returned. Kept here by the answer it came with.
+    turn_parts: dict[str, dict] = {}
 
     def chat(conversation: list[tuple[str, str]]) -> Turn:
         messages = [
-            {"id": f"m{i}", "role": role, "parts": [{"type": "text", "text": text}]}
+            {
+                "id": f"m{i}",
+                "role": role,
+                "parts": [{"type": "text", "text": text}]
+                + ([{"type": "data-turn", "data": turn_parts[text]}] if role == "assistant" and text in turn_parts else []),
+            }
             for i, (role, text) in enumerate(conversation)
         ]
         started = time.monotonic()
@@ -115,11 +138,17 @@ def app_chat():  # pragma: no cover - drives the real agent
         if observer is not None:
             outputs = [out for name, out in observer.results if name == "warehouse_query"]
             answer = expand_result_refs(answer, summarize(observer.results)["tables"])
+        part = _sse_turn(response.text)
+        if part is not None:
+            turn_parts[answer] = part
         return Turn(
             answer=answer,
             seconds=seconds,
             tool_calls=calls,
             query_outputs=outputs,
+            unverified=[str(n) for n in part.get("unverified") or []] if part is not None else None,
+            blocked=[str(n) for n in (part or {}).get("blocked") or []],
+            withheld=bool((part or {}).get("withheld")),
         )
 
     return chat

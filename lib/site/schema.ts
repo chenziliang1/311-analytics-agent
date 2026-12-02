@@ -135,6 +135,8 @@ export interface SiteConfig {
       readSource: string
       visualize: string
       answering: string
+      /** The answer is being written again: a number in it had no result behind it. */
+      checking: string
       /** Shown once a turn has run past the slow threshold. */
       slow: string
       stopAndRetry: string
@@ -208,6 +210,7 @@ export const REQUIRED_SITE_KEYS: readonly string[] = [
   "chat.status.readSource",
   "chat.status.visualize",
   "chat.status.answering",
+  "chat.status.checking",
   "chat.status.slow",
   "chat.status.stopAndRetry",
   "chat.status.busyRetrying",

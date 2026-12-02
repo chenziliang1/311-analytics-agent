@@ -249,6 +249,60 @@ def test_summary_and_render():
     assert "W01-defects" in render(summary)
 
 
+def test_the_apps_own_verdict_on_its_answer_is_what_gets_recorded():
+    """The eval reports what a user of the product would have seen flagged, not a second opinion."""
+    outputs = [{"status": "ok", "rows": [["oslo", 0.346], ["lima", 0.306]]}]
+
+    def chat(conversation):
+        # The app said nothing was unaccounted for, in an answer this check would have flagged.
+        return Turn("Oslo 34.6%, and 987 elsewhere.", 2.0, [], outputs, unverified=[])
+
+    assert run_case(CASE, CASE.questions[0], chat, lambda sql: (COLS, ROWS), None).unsupported == []
+    # Without the app (a scripted chat), the same rule is applied here.
+    scripted = scripted_chat("Oslo 34.6%, and 987 elsewhere.", outputs)
+    assert run_case(CASE, CASE.questions[0], scripted, lambda sql: (COLS, ROWS), None).unsupported == ["987"]
+
+
+def test_a_total_of_the_results_is_not_reported_to_the_judge_as_unsupported():
+    outputs = [{"status": "ok", "rows": [["oslo", 1200], ["lima", 800], ["kyiv", 450]]}]
+    chat = scripted_chat("2,450 widgets across the three plants.", outputs)
+    assert run_case(CASE, CASE.questions[0], chat, lambda sql: (COLS, ROWS), None).unsupported == []
+
+
+def test_rewritten_and_withheld_answers_are_counted_and_shown():
+    outputs = [{"status": "ok", "rows": [["oslo", 0.346], ["lima", 0.306]]}]
+    turns = iter([
+        Turn("Two plants.", 1.0, [], outputs, unverified=[]),
+        Turn("Oslo 34.6%.", 9.0, [], outputs, unverified=[], blocked=["41.2%"]),
+        Turn("Two plants.", 1.0, [], outputs, unverified=[]),
+        Turn("[RESULT:r1]", 9.0, [], outputs, unverified=[], blocked=["41.2%"], withheld=True),
+        Turn("Two plants.", 1.0, [], outputs, unverified=[]),
+        Turn("Oslo 34.6%, and 987.", 2.0, [], outputs, unverified=["987"]),
+    ])
+    scores = [run_case(CASE, CASE.questions[0], lambda conv: next(turns), lambda sql: (COLS, ROWS), None) for _ in range(3)]
+    assert [(s.blocked, s.withheld, s.answer) for s in scores[:2]] == [
+        (["41.2%"], False, "Oslo 34.6%."), (["41.2%"], True, "[RESULT:r1]"),
+    ]
+    summary = summarize(scores)
+    assert (summary["flagged_runs"], summary["rewritten_runs"], summary["withheld_runs"]) == (1, 2, 1)
+    shown = render(summary)
+    assert "1 shown with a number nothing accounts for, 2 held back and written again, 1 of those shown as results only" in shown
+    assert "R rewritten for its numbers, W withheld" in shown
+    assert "Number check" not in render(summarize(scores[:0]))
+
+
+def test_the_turn_part_is_read_from_the_stream():
+    from agent_app.eval.live import _sse_turn
+
+    stream = (
+        'data: {"type": "text-delta", "id": "t", "delta": "Oslo."}\n\n'
+        'data: {"type": "data-turn", "id": "d", "data": {"status": "ok", "unverified": [], "blocked": ["987"]}}\n\n'
+        "data: [DONE]\n\n"
+    )
+    assert _sse_turn(stream) == {"status": "ok", "unverified": [], "blocked": ["987"]}
+    assert _sse_turn('data: {"type": "error", "errorText": "x"}\n\n') is None
+
+
 def test_intervals_say_how_little_a_small_run_proves():
     from agent_app.eval.report import wilson_interval
 

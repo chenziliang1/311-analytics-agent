@@ -9,7 +9,7 @@ import type { Cell } from "@/lib/chat/csv"
 
 /** One step of a running turn. Transient: never stored on a message. */
 export type StatusEvent = {
-  /** thinking | warehouse_query | visualize | answering */
+  /** thinking | warehouse_query | visualize | answering | checking */
   phase: string
   /** The question as the agent passed it to the tool, when there is one. */
   detail: string | null
@@ -20,12 +20,22 @@ export type TurnData = {
   status: "ok" | "clarify" | "error"
   warnings: string[]
   /**
-   * Numbers in the answer that no query this turn returned
-   * (agent_app/number_check.py). Absent on answers saved before it existed.
+   * Numbers in the answer that nothing the queries returned accounts for
+   * (agent_app/number_check.py). Absent on answers saved before it existed;
+   * always empty where such answers are blocked.
    */
   unverified?: string[]
   /** The numbers the turn's queries returned; sent back with the history. */
   values?: number[]
+  /** The numbers its tools stated in words (SQL, definitions); sent back too. */
+  stated?: number[]
+  /**
+   * Only on a turn whose first answer was held back: the numbers it was
+   * written again for, and whether the second answer failed too, in which
+   * case the text is the results and a sentence saying so.
+   */
+  blocked?: string[]
+  withheld?: boolean
 }
 
 /**

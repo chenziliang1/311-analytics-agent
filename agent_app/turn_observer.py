@@ -72,6 +72,10 @@ class TurnObserver(HookProvider):
         self.results: list[tuple[str, dict]] = []
         #: The ok results of this turn by id, whole.
         self.by_id: dict[str, dict] = {}
+        #: Set while a turn asks the agent again (an answer held back by the
+        #: number check): the next invocation is the same turn, so what the
+        #: first one collected is kept, and result ids go on counting.
+        self.continuing = False
         self._tool_calls = 0
 
     @staticmethod
@@ -93,6 +97,8 @@ class TurnObserver(HookProvider):
         _OBSERVERS[event.agent] = self
 
     def _reset(self, event: BeforeInvocationEvent) -> None:
+        if self.continuing:
+            return
         self.results = []
         self.by_id = {}
         self._tool_calls = 0
@@ -107,8 +113,9 @@ class TurnObserver(HookProvider):
 
     def _model_call(self, event: BeforeModelCallEvent) -> None:
         # Before any tool the model is deciding what to do; after one, it is
-        # writing the answer from the results.
-        self._emit("answering" if self._tool_calls else "thinking")
+        # writing the answer from the results. Asked again, it is checking
+        # the numbers of the answer it wrote.
+        self._emit("checking" if self.continuing else "answering" if self._tool_calls else "thinking")
 
     def _tool_call(self, event: BeforeToolCallEvent) -> None:
         self._tool_calls += 1

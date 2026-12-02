@@ -21,8 +21,13 @@ import typing as T
 import uuid
 
 from .agent_response import has_tool_call_markup, parse_agent_response
-from .ai_sdk_adapter import earlier_turn_values, get_last_user_message_text, request_body_to_agent_history
-from .number_check import unverified_numbers
+from .ai_sdk_adapter import (
+    earlier_turn_stated,
+    earlier_turn_values,
+    get_last_user_message_text,
+    request_body_to_agent_history,
+)
+from .number_check import BLOCK, WARN, correction, turn_stated, unverified_numbers, withheld_answer
 from .turn_observer import Listener, TurnObserver, summarize
 from .utils import debug
 from .vendor.vercel_ai_sdk import RequestBody
@@ -53,12 +58,23 @@ class ChatResult:
     warnings: list[str] = dataclasses.field(default_factory=list)
     #: Results too long for a chat bubble, whole, for the CSV download.
     tables: list[dict] = dataclasses.field(default_factory=list)
-    #: Numbers in the answer that no query this turn returned (number_check).
+    #: Numbers in the answer shown that nothing accounts for (number_check).
+    #: Always empty where such answers are blocked.
     unverified_numbers: list[str] = dataclasses.field(default_factory=list)
     #: The numbers this turn's queries returned (turn_observer.summarize).
     values: list[float] = dataclasses.field(default_factory=list)
     #: Times the turn ran again because its answer was tool-call markup.
     markup_retries: int = 0
+    #: The numbers this turn's tools stated in words (number_check.turn_stated).
+    stated: list[float] = dataclasses.field(default_factory=list)
+    #: Times the agent wrote the answer again because the first had numbers
+    #: nothing accounts for (UNVERIFIED_NUMBERS=block).
+    number_retries: int = 0
+    #: The numbers that first answer was held back for.
+    blocked_numbers: list[str] = dataclasses.field(default_factory=list)
+    #: The second answer had one too: ``answer`` is the query results and a
+    #: sentence saying so, not what the agent wrote.
+    withheld: bool = False
 
     def to_json(self) -> dict:
         return dataclasses.asdict(self)
@@ -76,6 +92,10 @@ class ChatResult:
             unverified_numbers=[str(n) for n in data.get("unverified_numbers") or []],
             values=[float(v) for v in data.get("values") or []],
             markup_retries=int(data.get("markup_retries", 0) or 0),
+            stated=[float(v) for v in data.get("stated") or []],
+            number_retries=int(data.get("number_retries", 0) or 0),
+            blocked_numbers=[str(n) for n in data.get("blocked_numbers") or []],
+            withheld=bool(data.get("withheld")),
         )
 
 
@@ -91,6 +111,7 @@ def run_agent_turn(
     request_body: RequestBody,
     on_status: Listener | None = None,
     user: str | None = None,
+    numbers: str = WARN,
 ) -> ChatResult:
     """
     Run one turn on ``agent`` with the browser's history restored.
@@ -102,6 +123,10 @@ def run_agent_turn(
         turn_observer) while the turn runs.
     :param user: Who is asking, for the query audit log. None is anonymous
         (sign-in off).
+    :param numbers: What happens to an answer with a number nothing accounts
+        for: ``warn`` shows it with the numbers listed, ``block`` has it
+        written again and, failing that, shows the query results instead
+        (number_check).
     """
     with _AGENT_LOCK:
         observer = TurnObserver.of(agent)
@@ -112,14 +137,15 @@ def run_agent_turn(
                 "session_id": request_body.id or "",
             }
         try:
-            return _run_locked(agent, request_body, observer)
+            return _run_locked(agent, request_body, observer, numbers)
         finally:
             if observer is not None:
                 observer.listener = None
                 observer.identity = {}
+                observer.continuing = False
 
 
-def _run_locked(agent, request_body: RequestBody, observer: TurnObserver | None) -> ChatResult:
+def _run_locked(agent, request_body: RequestBody, observer: TurnObserver | None, numbers: str = WARN) -> ChatResult:
     # An answer that is tool-call markup gets one more try from the same
     # history (issue #24, cause unknown); both tries are paid for.
     input_tokens = output_tokens = 0
@@ -141,27 +167,56 @@ def _run_locked(agent, request_body: RequestBody, observer: TurnObserver | None)
             markup_retries=1,
         )
 
-    results = observer.results if observer is not None else []
-    summary = summarize(results)
     # What the user asked is not new; what an earlier answer said is not
-    # evidence either: earlier turns count through the numbers their queries
-    # returned, which the browser sends back (earlier_turn_values).
+    # evidence either: earlier turns count through what their queries
+    # returned and stated, which the browser sends back with the history.
     asked = [
         part.text
         for message in request_body.messages
         if message.role == "user"
         for part in message.text_parts()
     ]
+    earlier_values, earlier_stated = earlier_turn_values(request_body), earlier_turn_stated(request_body)
+    instructions = str(getattr(agent, "system_prompt", None) or "")
+
+    def results() -> list[tuple[str, dict]]:
+        return observer.results if observer is not None else []
+
+    def flagged_in(text: str) -> list[str]:
+        return unverified_numbers(text, results(), asked, earlier_values, earlier_stated, instructions)
+
+    flagged = flagged_in(answer)
+    blocked: list[str] = []
+    withheld = False
+    if flagged and numbers == BLOCK:
+        # Not shown. The agent is told which numbers and writes the answer
+        # again, with what it has already queried still in front of it and a
+        # fresh tool budget; a second answer that fails too is replaced by
+        # the results themselves.
+        blocked, flagged = flagged, []
+        debug(f"[Agent] answer held back, numbers nothing accounts for: {blocked[:20]}")
+        again, second, usage = _ask_again(agent, correction(blocked), observer)
+        input_tokens += int(usage.get("inputTokens", 0) or 0)
+        output_tokens += int(usage.get("outputTokens", 0) or 0)
+        still = flagged_in(second) if second and not has_tool_call_markup(second) else None
+        if still == []:
+            reasoning, answer = "\n\n".join(r for r in (reasoning, again) if r), second
+        else:
+            debug(f"[Agent] no second answer to show ({still or 'none, or markup'}): showing the results")
+            answer, withheld = withheld_answer(results()), True
+
     return ChatResult(
         answer=answer or EMPTY_ANSWER,
         reasoning=reasoning,
         input_tokens=input_tokens,
         output_tokens=output_tokens,
-        unverified_numbers=unverified_numbers(
-            answer, results, asked, earlier_values=earlier_turn_values(request_body)
-        ),
+        unverified_numbers=flagged,
         markup_retries=attempt,
-        **summary,
+        stated=turn_stated(results()),
+        number_retries=1 if blocked else 0,
+        blocked_numbers=blocked,
+        withheld=withheld,
+        **summarize(results()),
     )
 
 
@@ -169,12 +224,32 @@ def _ask(agent, request_body: RequestBody) -> tuple[str, str, dict]:
     """One run of the agent on the restored history: (reasoning, answer, usage)."""
     agent.messages.clear()
     agent.messages.extend(request_body_to_agent_history(request_body))
-    before = len(agent.messages)
+    return _invoke(agent, get_last_user_message_text(request_body))
 
+
+def _ask_again(agent, prompt: str, observer: TurnObserver | None) -> tuple[str, str, dict]:
+    """
+    One more run in the same turn, on the conversation as the first run left
+    it. Never raises: a second run that fails is an answer that could not be
+    confirmed, and the turn still has the results to show.
+    """
+    if observer is not None:
+        observer.continuing = True
+    try:
+        return _invoke(agent, prompt)
+    except Exception as e:
+        debug(f"[Agent] the second run failed: {type(e).__name__}: {e}")
+        return "", "", {}
+    finally:
+        if observer is not None:
+            observer.continuing = False
+
+
+def _invoke(agent, prompt: str) -> tuple[str, str, dict]:
     # Strands' default handler prints the stream to stdout; on Vercel stdout
     # is part of the response, so keep it out.
     with contextlib.redirect_stdout(io.StringIO()):
-        result = agent(get_last_user_message_text(request_body))
+        result = agent(prompt)
 
     # NOT metrics.accumulated_usage: strands accumulates that across the
     # lifetime of the Agent instance, so it would re-count every earlier turn.
@@ -182,8 +257,28 @@ def _ask(agent, request_body: RequestBody) -> tuple[str, str, dict]:
     invocations = getattr(result.metrics, "agent_invocations", None) or []
     usage = invocations[-1].usage if invocations else {}
 
-    reasoning, answer = parse_agent_response(agent.messages, before)
+    reasoning, answer = parse_agent_response(agent.messages, _reply_start(agent.messages, prompt))
     return reasoning, answer, usage
+
+
+def _reply_start(messages: list, prompt: str) -> int:
+    """
+    Where the reply to ``prompt`` starts in ``messages``: after the last user
+    message that is the prompt.
+
+    Found by looking, not by counting the messages before the run: the
+    agent's conversation manager drops the oldest messages once a run is
+    over, so a count taken before it points past the end of a long
+    conversation, and the reply read from there is empty. A prompt that was
+    itself dropped leaves only its reply, which then starts at 0.
+    """
+    for i in range(len(messages) - 1, -1, -1):
+        message = messages[i]
+        if message.get("role") == "user" and any(
+            isinstance(block, dict) and block.get("text") == prompt for block in message.get("content") or []
+        ):
+            return i + 1
+    return 0
 
 
 async def relay(run: T.Callable[[Listener], ChatResult]) -> T.AsyncIterator[tuple[str, T.Any]]:

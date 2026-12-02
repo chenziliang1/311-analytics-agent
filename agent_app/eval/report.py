@@ -91,6 +91,13 @@ def summarize(scores: list[CaseScore]) -> dict:
         # How often the fast path fired. With FAST_PATH off this is 0; on, it
         # is the share of questions the gate judged plain enough to compile.
         "compiled_runs": sum(1 for s in scores if s.compiled),
+        # The number check: answers shown with a number nothing accounts for
+        # (where they are only flagged), answers held back for one and
+        # written again (where they are blocked), and those of them whose
+        # second answer failed too, so that the results alone were shown.
+        "flagged_runs": sum(1 for s in scores if s.unsupported),
+        "rewritten_runs": sum(1 for s in scores if s.blocked),
+        "withheld_runs": sum(1 for s in scores if s.withheld),
         "metrics": metrics,
         "intervals": intervals,
         "thresholds": {k: v[0] for k, v in THRESHOLDS.items()},
@@ -154,6 +161,12 @@ def append_results(path: "Path", summary: dict, when: "datetime.datetime | None"
 def render(summary: dict) -> str:
     compiled = summary.get("compiled_runs", 0)
     lines = [f"{summary['runs']} runs, {summary['errors']} errors" + (f", {compiled} answered by the fast path" if compiled else ""), ""]
+    flagged, rewritten = summary.get("flagged_runs", 0), summary.get("rewritten_runs", 0)
+    if flagged or rewritten:
+        lines[0] += (
+            f"\nNumber check: {flagged} shown with a number nothing accounts for, {rewritten} held back and "
+            f"written again, {summary.get('withheld_runs', 0)} of those shown as results only"
+        )
     for name, value in summary["metrics"].items():
         shown = "n/a" if value is None else (f"{value:.1f}s" if "latency" in name else f"{value:.1%}")
         gate = summary["passed"].get(name)
@@ -175,10 +188,14 @@ def render(summary: dict) -> str:
                 {True: "A", False: "a", None: "?"}[case["answer_ok"]],
                 {True: "H", False: "-", None: "?"}[case["hallucinated"]],
                 "C" if case.get("compiled") else " ",
+                "W" if case.get("withheld") else "R" if case.get("blocked") else " ",
             ]
         )
         note = case["error"] or case["judge_reason"]
         lines.append(f"  {flags}  {case['case_id']:24s} {case['seconds']:5.1f}s  {note[:90]}")
     lines.append("")
-    lines.append("  S/s sql result matched/not, A/a answer correct/not, H hallucinated, ? judge off, C compiled (fast path)")
+    lines.append(
+        "  S/s sql result matched/not, A/a answer correct/not, H hallucinated, ? judge off, C compiled (fast path), "
+        "R rewritten for its numbers, W withheld"
+    )
     return "\n".join(lines)
