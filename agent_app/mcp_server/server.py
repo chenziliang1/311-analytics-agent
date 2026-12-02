@@ -119,6 +119,20 @@ def tenant_checks(engine, tenant_access, on_error=None, internal_engine=None):
 
 @functools.cache
 def _build_default_deps() -> WarehouseDeps:  # pragma: no cover - needs a database and a model
+    return build_deps()
+
+
+def build_deps(writer=None, audit=None) -> WarehouseDeps:  # pragma: no cover - needs a database
+    """
+    The tool's dependencies as this deployment configures them.
+
+    :param writer: Used instead of the model's. With ``audit`` given too,
+        nothing here needs a model, a metrics namespace or the audit role:
+        ``agent-app check-tenant-scope`` asks through the tenant access, the
+        role checks, the guard and the connections the tool is served with,
+        and brings a writer and an audit log of its own.
+    :param audit: Used instead of the log files, the metrics and QUERY_LOG.
+    """
     import sqlalchemy as sa
 
     from ..api import one
@@ -132,7 +146,8 @@ def _build_default_deps() -> WarehouseDeps:  # pragma: no cover - needs a databa
         name.lower()
         for name in sa.inspect(one.engine).get_table_names(schema=one.warehouse_schema)
     }
-    metrics = one.metrics("mcp")
+    if writer is None or audit is None:
+        metrics = one.metrics("mcp")
 
     def on_usage(input_tokens: int, output_tokens: int) -> None:
         metrics.put("InputTokens", input_tokens)
@@ -194,7 +209,7 @@ def _build_default_deps() -> WarehouseDeps:  # pragma: no cover - needs a databa
         verify_role=verify_role,
         verify_unscoped=verify_unscoped,
         fast_path=one.config.fast_path,
-        writer=model_writer(
+        writer=writer or model_writer(
             one.sql_writer_model,
             writer_system_prompt(
                 path_enum.path_sql_writer_prompt_md.read_text(encoding="utf-8"),
@@ -202,7 +217,7 @@ def _build_default_deps() -> WarehouseDeps:  # pragma: no cover - needs a databa
             ),
             on_usage=on_usage,
         ),
-        audit=fan_out(
+        audit=audit or fan_out(
             jsonl_audit_log(path_enum.path_query_log_jsonl),
             stderr_audit_log(),
             query_metrics_sink(metrics),

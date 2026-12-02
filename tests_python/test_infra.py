@@ -131,7 +131,9 @@ def test_the_deployment_and_every_workflow_that_queries_say_what_scope_is():
     for workflow in sorted((root / ".github" / "workflows").glob("*.yml")):
         text = workflow.read_text()
         if "SNOWFLAKE_PRIVATE_KEY" in text:
-            assert 'TENANT_SCOPE: "off"' in text, workflow.name
+            # One workflow is there to take the scoped path, and says "on".
+            said = 'TENANT_SCOPE: "on"' if workflow.name == "tenant-scope.yml" else 'TENANT_SCOPE: "off"'
+            assert said in text, workflow.name
     assert 'TENANT_SCOPE="off"' in (root / ".env.example").read_text()
 
 
@@ -294,3 +296,31 @@ def test_github_deploy_role_is_main_branch_only_and_can_only_hop_to_cdk_roles():
     ] or by_sid["CanaryAsksTheAgent"]["Resource"] == "arn:aws:bedrock-agentcore:us-east-1:111122223333:runtime/citypulse_agent*"
     assert by_sid["CanaryReportsToTheDashboard"]["Condition"] == {"StringEquals": {"cloudwatch:namespace": "CityPulse"}}
     assert "bedrock:InvokeModel" not in body
+
+
+def test_the_tenant_scope_workflow_maps_the_logins_the_check_asks_as():
+    """The workflow's env and the check's defaults are two files; a rename in one refuses every run."""
+    import yaml
+
+    from agent_app import scope_check
+    from agent_app.tenant_access import parse_logins, parse_role_map
+
+    root = Path(__file__).resolve().parents[1]
+    workflow = yaml.safe_load((root / ".github" / "workflows" / "tenant-scope.yml").read_text())
+    env = workflow["jobs"]["check"]["env"]
+    assert env["TENANT_SCOPE"] == "on"
+    assert parse_role_map(env["TENANT_ROLE_MAP"]) == {scope_check.TENANT_LOGIN: "CITYPULSE_TENANT_DEMO"}
+    assert parse_logins(env["TENANT_INTERNAL_USERS"]) == {scope_check.ANALYST_LOGIN}
+    # No default role: the login nothing is mapped for has to be refused.
+    assert "TENANT_DEFAULT_ROLE" not in env
+    # No model key and no audit key: it calls no model and writes nothing.
+    assert set(env) == {"SNOWFLAKE_PRIVATE_KEY", "TENANT_SCOPE", "TENANT_ROLE_MAP", "TENANT_INTERNAL_USERS"}
+    # A failed check must fail the step: the pipe into tee would otherwise hide it.
+    steps = {s.get("name"): s for s in workflow["jobs"]["check"]["steps"]}
+    for name in ("Ask the tool as three users", "The warehouse tests"):
+        assert "set -o pipefail" in steps[name]["run"], name
+    # pytest is an extra: a plain sync installs the app and not the tests' runner.
+    assert "--extra test" in steps["Install"]["run"]
+    assert scope_check.HOW_TO.endswith(
+        f'TENANT_SCOPE=on TENANT_ROLE_MAP="{env["TENANT_ROLE_MAP"]}" TENANT_INTERNAL_USERS="{env["TENANT_INTERNAL_USERS"]}"'
+    )

@@ -1,0 +1,120 @@
+# Tenant scope against the real warehouse, every morning and on pull requests
+# that change what decides it. The deployed demo scopes nobody
+# (TENANT_SCOPE=off, infra/app.py), and so do the canary and both evals, so
+# without this nothing that runs on its own ever takes the scoped path: the
+# role switch, the row access policy and the refusal of an unmapped login were
+# covered by unit tests and by commands someone had to remember to run.
+#
+# Two steps, neither calls a model:
+#
+# - `agent-app check-tenant-scope` asks the warehouse tool as three users (an
+#   internal analyst, a login mapped to one tenant's role, a login mapped to
+#   nothing) and compares what each is answered (agent_app/scope_check.py);
+# - the tests marked `warehouse`, which the test job in ci.yml skips because
+#   it holds no database credentials.
+#
+# Needs the query user's key only: that user holds the demo tenant's role.
+# The logins below exist nowhere but here. Read-only: the check keeps its
+# audit rows to itself, so no audit key is passed. A pull request from a fork
+# is given no secret, so there the job says so and passes.
+#
+# What it does not cover: the deployed runtime's own setting. Production
+# answers as the service role until infra/app.py says otherwise.
+name: tenant-scope
+
+on:
+  schedule:
+    - cron: "40 12 * * *"  # after the canary's 12:00, while the warehouse is likely still awake
+  workflow_dispatch:
+  pull_request:
+    paths:
+      - "agent_app/scope_check.py"
+      - "agent_app/tenant_access.py"
+      - "agent_app/tenant_check.py"
+      - "agent_app/sql_utils.py"
+      - "agent_app/sql_guard.py"
+      - "agent_app/config.py"
+      - "agent_app/mcp_server/**"
+      - "agent_app/one/**"
+      - "infra/snowflake/**"
+      - "tests_python/test_tenant_scope_warehouse.py"
+      - ".env.defaults"
+      - "uv.lock"
+      - ".github/workflows/tenant-scope.yml"
+
+concurrency:
+  group: tenant-scope-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+  issues: write
+
+jobs:
+  check:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    env:
+      SNOWFLAKE_PRIVATE_KEY: ${{ secrets.SNOWFLAKE_PRIVATE_KEY }}
+      TENANT_SCOPE: "on"
+      TENANT_ROLE_MAP: "scope-check-tenant=CITYPULSE_TENANT_DEMO"
+      TENANT_INTERNAL_USERS: "scope-check-analyst"
+    steps:
+      - name: Check the secret is set
+        id: secrets
+        run: |
+          if [ -z "$SNOWFLAKE_PRIVATE_KEY" ]; then
+            echo "::notice::SNOWFLAKE_PRIVATE_KEY is not set; skipping the tenant scope check."
+            echo "run=false" >> "$GITHUB_OUTPUT"
+          else
+            echo "run=true" >> "$GITHUB_OUTPUT"
+          fi
+      - uses: actions/checkout@v7
+        if: steps.secrets.outputs.run == 'true'
+      - uses: astral-sh/setup-uv@v10.3.0
+        if: steps.secrets.outputs.run == 'true'
+        with:
+          python-version: "3.12"
+      - name: Install
+        if: steps.secrets.outputs.run == 'true'
+        run: uv sync --locked --extra test  # pytest, for the warehouse tests below
+      - name: Ask the tool as three users
+        if: steps.secrets.outputs.run == 'true'
+        run: |
+          set -o pipefail
+          .venv/bin/agent-app check-tenant-scope 2>&1 | tee scope.log
+      - name: The warehouse tests
+        if: always() && steps.secrets.outputs.run == 'true'
+        run: |
+          set -o pipefail
+          .venv/bin/python -m pytest tests_python/test_tenant_scope_warehouse.py -m warehouse -rs 2>&1 | tee tests.log
+      - name: Summary
+        if: always() && steps.secrets.outputs.run == 'true'
+        run: |
+          {
+            echo '## Tenant scope'
+            echo '```'
+            cat scope.log 2>/dev/null || echo 'check-tenant-scope did not run'
+            echo
+            tail -n 12 tests.log 2>/dev/null || echo 'the warehouse tests did not run'
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
+      - name: Open or update the issue
+        if: failure() && steps.secrets.outputs.run == 'true' && github.event_name != 'pull_request'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          body="The tenant scope check of $(date -u +%Y-%m-%d) failed against the warehouse. Run: $GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID
+
+          \`\`\`
+          $(cat scope.log 2>/dev/null || echo 'check-tenant-scope did not run')
+
+          $(tail -n 12 tests.log 2>/dev/null || echo 'the warehouse tests did not run')
+          \`\`\`"
+          existing=$(gh issue list --label tenant-scope --state open --json number --jq '.[0].number')
+          if [ -n "$existing" ]; then
+            gh issue comment "$existing" --body "$body"
+          else
+            gh label create tenant-scope --description "The daily tenant scope check failed" --color B60205 2>/dev/null || true
+            gh issue create --title "Tenant scope check failed on $(date -u +%Y-%m-%d)" --label tenant-scope --body "$body"
+          fi
