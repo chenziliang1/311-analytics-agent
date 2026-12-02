@@ -164,3 +164,52 @@ class TestSnowflakeSessions:
         assert o.audit_engine.url.username == "SHOP_AUDIT_SVC"
         assert o.engine.url.username == "SHOP_RO_SVC"
         assert o._snowflake_private_key(audit=True) != o._snowflake_private_key()
+
+    def test_the_operator_engine_is_the_loader_in_the_audit_schema(self, tmp_path, monkeypatch):
+        """What reads QUERY_LOG and FEEDBACK: no role a user's query runs as does."""
+        from agent_app.one.one_02_db import secondary_roles_off
+
+        o = self.one_with(tmp_path, snowflake_audit_role="SHOP_AUDIT_WRITER")
+        key = tmp_path / "ro.p8"  # any key file: building an engine reads none
+        monkeypatch.setenv("SNOWFLAKE_LOADER_USER", "SHOP_LOADER_SVC")
+        monkeypatch.setenv("SNOWFLAKE_LOADER_ROLE", "SHOP_LOADER")
+        monkeypatch.setenv("SNOWFLAKE_LOADER_KEY_PATH", str(key))
+        url = o.operator_engine.url
+        assert (url.username, url.query["role"], url.database) == ("SHOP_LOADER_SVC", "SHOP_LOADER", "SHOP/CITYPULSE_AUDIT")
+        assert o.operator_engine is not o.engine and o.operator_engine is not o.audit_engine
+        assert sa.event.contains(o.operator_engine, "connect", secondary_roles_off)
+
+    def test_the_loaders_key_is_named_by_path_and_never_read_into_the_config(self, tmp_path, monkeypatch):
+        from agent_app.one import one_02_db
+
+        opened, create_engine = {}, sa.create_engine
+
+        def recording(url, **kwargs):
+            opened[url.username] = kwargs["connect_args"]
+            return create_engine(url, **kwargs)
+
+        monkeypatch.setattr(one_02_db.sa, "create_engine", recording)
+        o = self.one_with(tmp_path)
+        monkeypatch.setenv("SNOWFLAKE_LOADER_KEY_PATH", str(tmp_path / "ro.p8"))
+        monkeypatch.delenv("SNOWFLAKE_LOADER_USER", raising=False)
+        o.operator_engine
+        assert opened["CITYPULSE_LOADER_SVC"]["private_key_file"] == str(tmp_path / "ro.p8")
+        assert "private_key" not in opened["CITYPULSE_LOADER_SVC"]
+        # push-secrets uploads what the Config holds, and the runtimes read it back.
+        assert not [f for f in vars(o.config) if "loader" in f.lower()]
+
+    def test_no_loader_key_on_the_machine_means_no_operator_engine(self, tmp_path, monkeypatch):
+        """Every deployed runtime and CI: the loader's key never leaves the operator's machine."""
+        o = self.one_with(tmp_path)
+        monkeypatch.setenv("SNOWFLAKE_LOADER_KEY_PATH", str(tmp_path / "absent.p8"))
+        assert o.operator_engine is None
+
+    def test_postgres_has_no_operator_engine(self, tmp_path, monkeypatch):
+        from agent_app.config import Config
+        from agent_app.one.one_00_main import One
+
+        monkeypatch.setenv("SNOWFLAKE_LOADER_KEY_PATH", str(tmp_path / "ro.p8"))
+        (tmp_path / "ro.p8").write_text("not read")
+        o = One()
+        o.config = Config(warehouse="postgres")
+        assert o.operator_engine is None

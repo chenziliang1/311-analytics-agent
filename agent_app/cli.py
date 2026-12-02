@@ -186,24 +186,23 @@ class Cli:
         :param reason: Shown to users in the refusal. Required with --on.
         """
         import getpass
-        import os
-        from pathlib import Path
 
         import snowflake.connector
 
         from agent_app.api import one
+        from agent_app.one.one_02_db import loader_login
         from agent_app.switches import KILL, SUSPEND, Switches, upsert_sql
 
         config = one.config
         table = config.switch_table
         if not table:
             raise SystemExit("SWITCH_TABLE is not set.")
-        key_path = Path(os.environ.get("SNOWFLAKE_LOADER_KEY_PATH", "~/.snowflake/citypulse/loader_rsa_key.p8")).expanduser()
+        user, role, key_path = loader_login()
         conn = snowflake.connector.connect(
             account=config.snowflake_account,
-            user=os.environ.get("SNOWFLAKE_LOADER_USER", "CITYPULSE_LOADER_SVC"),
+            user=user,
             private_key_file=str(key_path),
-            role=os.environ.get("SNOWFLAKE_LOADER_ROLE", "CITYPULSE_LOADER"),
+            role=role,
             warehouse=config.snowflake_warehouse,
             database=config.snowflake_database,
         )
@@ -289,13 +288,18 @@ class Cli:
         """
         Try, on the agent's own connections, what each role may do to the
         audit tables: the query role should be refused an INSERT once
-        SNOWFLAKE_AUDIT_ROLE is set, the audit role should manage one and be
-        refused a read of the data, and neither session should have secondary
-        roles on.
+        SNOWFLAKE_AUDIT_ROLE is set and a SELECT always, the audit role should
+        manage an INSERT and be refused a read of the data, and neither
+        session should have secondary roles on.
 
-        Every INSERT it tries is rolled back. Without SNOWFLAKE_AUDIT_ROLE it
-        reports that the query role writes its own audit rows, and fails only
-        on secondary roles or a write that does not work.
+        On a machine with the loader's key it also tries the loader, which
+        should read the tables and be refused an UPDATE and a DELETE: it is
+        until infra/snowflake/audit_owner.sql has been run, because it owns
+        them.
+
+        Every statement it tries is rolled back. Without SNOWFLAKE_AUDIT_ROLE
+        it reports that the query role writes its own audit rows, and fails
+        only on a read, secondary roles or a write that does not work.
         """
         from agent_app.api import one
         from agent_app.audit_check import check_audit_role, render
@@ -308,6 +312,7 @@ class Cli:
             one.engine,
             one.audit_engine if c.snowflake_audit_role else None,
             f"{one.warehouse_schema}.service_requests",
+            operator_engine=one.operator_engine,
         )
         print(render(report))
         raise SystemExit(0 if report.ok else 1)
@@ -474,6 +479,9 @@ class Cli:
         the comment and the query that ran -- the suspect query, for a
         reviewer to correct before the case joins data/eval/golden_cases.yml.
 
+        On Snowflake it reads the two audit tables as the loader (its key
+        under ~/.snowflake/citypulse/): the agent's own roles cannot.
+
         :param rating: down, up, or all.
         :param days: How far back to list.
         :param draft: A vote id (prefix) to draft a golden case from.
@@ -493,7 +501,15 @@ class Cli:
         on_snowflake = one.config.warehouse == "snowflake"
         since = datetime.datetime.utcnow() - datetime.timedelta(days=int(days))
         if on_snowflake:
-            votes = read_warehouse_feedback(one.engine, since)
+            if one.operator_engine is None:
+                from agent_app.one.one_02_db import loader_login
+
+                raise SystemExit(
+                    "The feedback and the query log are read as the loader, and its key "
+                    f"({loader_login()[2]}, or SNOWFLAKE_LOADER_KEY_PATH) is not on this machine. "
+                    "The role that runs users' queries holds no SELECT on them."
+                )
+            votes = read_warehouse_feedback(one.operator_engine, since)
         else:
             votes = [v for v in read_jsonl_feedback(path_enum.path_feedback_jsonl) if v.rated_at >= since]
             votes.sort(key=lambda v: v.rated_at, reverse=True)
@@ -505,7 +521,7 @@ class Cli:
                 raise SystemExit(1)
             vote = matches[0]
             if on_snowflake:
-                queries = read_session_queries(one.engine, vote.session_id, vote.rated_at)
+                queries = read_session_queries(one.operator_engine, vote.session_id, vote.rated_at)
             else:
                 queries = read_jsonl_session_queries(path_enum.path_query_log_jsonl, vote.session_id, vote.rated_at)
             out = path_enum.dir_feedback_drafts / f"F-{vote.feedback_id[:8]}.yml"

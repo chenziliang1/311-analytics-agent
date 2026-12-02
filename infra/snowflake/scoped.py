@@ -25,16 +25,17 @@ at all.
             the two roles and the two users, for an ACCOUNTADMIN to run in a
             worksheet.
     grant   As the loader: both roles get SELECT on ANALYTICS; the login role
-            also gets what the agent does with no user at all (the role
-            table, the switches, and the audit tables: to read, and to write
-            only while the account has no CITYPULSE_AUDIT_WRITER). The policy
-            is not changed here: `load.py --step secure` rewrites it, and its
-            list names CITYPULSE_ANALYST and not CITYPULSE_LOGIN.
+            also gets what the agent reads with no user at all (the role
+            table and the switches), and an INSERT on the audit tables only
+            while the account has no CITYPULSE_AUDIT_WRITER. It reads neither
+            audit table. The policy is not changed here: `load.py --step
+            secure` rewrites it, and its list names CITYPULSE_ANALYST and not
+            CITYPULSE_LOGIN.
     verify  Connects as both users and counts. As CITYPULSE_SCOPED_SVC: no
             row of any table with a tenant_id as the login role, one tenant
             as the demo role, and no way to CITYPULSE_ANALYST or
             CITYPULSE_RO. As CITYPULSE_ANALYST_SVC: every tenant, and no way
-            to CITYPULSE_RO. And who may write the audit tables.
+            to CITYPULSE_RO. And who may read and write the audit tables.
 
 Nothing here touches CITYPULSE_RO or its user: the demo keeps working as it
 did. The agent's side is SNOWFLAKE_USER, SNOWFLAKE_ROLE=CITYPULSE_LOGIN,
@@ -85,27 +86,28 @@ def step_grant(conn) -> None:
         # in a table with a tenant_id; the shared lookups it reads in full,
         # as every tenant's role does.
         load.run(cur, f"GRANT SELECT ON ALL TABLES IN SCHEMA {load.DATABASE}.ANALYTICS TO ROLE {role}")
-    # What the agent does with no user: read the audit log and feedback
-    # (`agent-app feedback`), the login -> role table and the operator's
-    # switches.
+    # What the agent reads with no user: the login -> role table and the
+    # operator's switches. Not the query log or feedback: a role users'
+    # queries are opened as reads neither (load.py, step secure, which also
+    # takes away a SELECT this step used to grant).
     load.run(cur, f"GRANT USAGE ON SCHEMA {AUDIT} TO ROLE {LOGIN_ROLE}")
-    for table in load.AUDIT_TABLES:
-        load.run(cur, f"GRANT SELECT ON TABLE {AUDIT}.{table} TO ROLE {LOGIN_ROLE}")
     for table in (load.USER_ROLE_TABLE, load.SWITCH_TABLE):
         load.run(cur, f"GRANT SELECT ON TABLE {table} TO ROLE {LOGIN_ROLE}")
     # Who writes them is CITYPULSE_RO's rule (load.py, step secure): the
     # writer role where the account has one, and the role users' queries are
     # opened as only where it does not. Nothing is taken away here: an INSERT
     # granted before the writer role existed stays until `load.py --step
-    # audit-revoke`, and `verify` fails until then.
-    if load.grant_audit_writer(cur):
+    # audit-revoke`, and `verify` fails until then. Only on the tables the
+    # loader still owns: after audit_owner.sql the grants are the owner's.
+    owned = load.loader_owned(cur)
+    if load.grant_audit_writer(cur, owned):
         writes = f"{load.AUDIT_WRITER} writes the audit tables"
     else:
-        for table in load.AUDIT_TABLES:
+        for table in owned:
             load.run(cur, f"GRANT INSERT ON TABLE {AUDIT}.{table} TO ROLE {LOGIN_ROLE}")
         writes = f"it writes the audit tables too (the account has no {load.AUDIT_WRITER} role)"
-    load.log(f"grants: {LOGIN_ROLE} = SELECT on ANALYTICS (no tenant's rows), the audit tables, the role "
-             f"table and the switches; {writes}; {ANALYST_ROLE} = SELECT on ANALYTICS")
+    load.log(f"grants: {LOGIN_ROLE} = SELECT on ANALYTICS (no tenant's rows), the role table and the "
+             f"switches; {writes}; {ANALYST_ROLE} = SELECT on ANALYTICS")
 
 
 def tenant_tables(cur) -> list[str]:
@@ -114,15 +116,19 @@ def tenant_tables(cur) -> list[str]:
         WHERE table_schema = 'ANALYTICS' AND column_name = 'TENANT_ID' ORDER BY table_name""")]
 
 
-def insert_holders(cur) -> set[str]:
-    """The roles that hold INSERT on either audit table, as the tables' owner sees the grants."""
-    holders = set()
+def grant_holders(cur, privilege: str) -> set[str]:
+    """The roles that hold a privilege on either audit table, as the loader (which reads both) sees the grants."""
+    found = set()
     for table in load.AUDIT_TABLES:
         cur.execute(f"SHOW GRANTS ON TABLE {AUDIT}.{table}")
         names = [d[0] for d in cur.description]
-        privilege, grantee = names.index("privilege"), names.index("grantee_name")
-        holders |= {row[grantee] for row in cur.fetchall() if row[privilege] == "INSERT"}
-    return holders
+        granted, grantee = names.index("privilege"), names.index("grantee_name")
+        found |= {row[grantee] for row in cur.fetchall() if row[granted] == privilege}
+    return found
+
+
+def insert_holders(cur) -> set[str]:
+    return grant_holders(cur, "INSERT")
 
 
 def step_verify(conn, scoped, analyst) -> bool:
@@ -179,6 +185,12 @@ def step_verify(conn, scoped, analyst) -> bool:
     rows = load.run(acur, "SELECT COUNT(*) FROM ANALYTICS.TENANTS")[0][0]
     check(rows == every and every > 0, f"{ANALYST_ROLE} sees {rows} of {every} tenants")
     cannot_take(acur, ANALYST_USER, "CITYPULSE_RO")
+
+    # Who may read the audit tables: no role a user's query runs as.
+    readers = grant_holders(cur, "SELECT") & {"CITYPULSE_RO", LOGIN_ROLE, ANALYST_ROLE, load.DEMO_ROLE}
+    check(not readers,
+          f"{', '.join(sorted(readers))} can read the audit tables: `load.py --step secure` takes that away"
+          if readers else "no role a user's query runs as can read the audit tables")
 
     # Who may write the audit tables: the writer role alone where the account
     # has one, the login role where it does not. Never the analysts' role.

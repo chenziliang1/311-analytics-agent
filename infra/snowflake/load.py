@@ -10,14 +10,18 @@ and check it.
     raw     SQLite -> CITYPULSE_311.RAW, as Parquet through an internal stage.
             Types as the seed had them: timestamps are still text here.
     model   STAGING views cast every column to the ANALYTICS type; the 23
-            ANALYTICS tables (ddl.sql) are filled from them.
+            ANALYTICS tables (ddl.sql) are filled from them. The query log is
+            in ddl.sql too and is not touched here: a reload replaces data,
+            never the record of who asked what.
     tenant  The per-request tables (descriptions, events, work orders, ...)
             get a tenant_id copied from their request, so the policy can
             guard them too.
-    secure  CITYPULSE_RO gets SELECT on ANALYTICS and the audit tables; the
-            INSERT on the query log and feedback goes to CITYPULSE_AUDIT_WRITER
-            when the account has that role, and to CITYPULSE_RO when it does
-            not. The row access policy goes on every table with a tenant_id.
+    secure  CITYPULSE_RO gets SELECT on ANALYTICS. The query log and feedback
+            are created once and read by the loader alone: CITYPULSE_RO, the
+            role a user's SQL runs as, loses any SELECT it held on them. Their
+            INSERT goes to CITYPULSE_AUDIT_WRITER when the account has that
+            role, and to CITYPULSE_RO when it does not. The row access policy
+            goes on every table with a tenant_id.
     users   The login -> role table the agent reads for per-user tenant
             scope (CITYPULSE_AUDIT.USER_ROLE_ACCESS), created empty.
     switches The operator's kill switch and per-metric suspensions
@@ -35,6 +39,12 @@ of their own (the order is in the README, "The audit writer"):
                    agent writes them as CITYPULSE_AUDIT_WRITER.
     audit-restore  Gives that INSERT back: the rollback.
 
+The loader owns what it creates, and an owner can rewrite its table whatever
+it was granted. audit_owner.sql (an admin runs it once, after `secure`) gives
+the query log and feedback to SYSADMIN; from then on the loader reads them and
+their grants are no longer its to change, so `secure` leaves those alone and
+the two audit steps print the statements for the admin instead.
+
 Runs as CITYPULSE_LOADER_SVC with the key bootstrap.py generated. Idempotent:
 each step replaces what it builds.
 """
@@ -45,6 +55,7 @@ import re
 import sqlite3
 import sys
 import time
+import typing as T
 from pathlib import Path
 
 import pandas as pd
@@ -72,6 +83,9 @@ POLICY = "ANALYTICS.CROSS_TENANT_INTERNAL"
 #: it; an account bootstrapped before it existed has none until that is run.
 AUDIT_WRITER = "CITYPULSE_AUDIT_WRITER"
 AUDIT_TABLES = ("QUERY_LOG", "FEEDBACK")
+#: This script's own role. It owns every table it creates, the audit tables
+#: among them until audit_owner.sql has been run.
+LOADER = "CITYPULSE_LOADER"
 #: What a scoped warehouse's agent connects as (scoped.py). Like CITYPULSE_RO
 #: it is a role users' queries are opened as, so the same rule decides whether
 #: it may write the audit tables. An account that is only the demo has none.
@@ -139,7 +153,12 @@ def step_raw(conn, seed: sqlite3.Connection) -> None:
 def step_model(conn, seed: sqlite3.Connection) -> None:
     cur = conn.cursor()
     ddl = (HERE / "ddl.sql").read_text(encoding="utf-8")
-    statements = re.findall(r"CREATE TABLE .*?\n\);", ddl, re.S)
+    # Not the query log: it is in ddl.sql for its columns, and replacing it
+    # here threw away every row at each reload. step_secure creates it once.
+    statements = [
+        s for s in re.findall(r"CREATE TABLE .*?\n\);", ddl, re.S)
+        if not s.startswith("CREATE TABLE CITYPULSE_AUDIT.")
+    ]
     for stmt in statements:
         run(cur, stmt.replace("CREATE TABLE ", "CREATE OR REPLACE TABLE ", 1))
     log(f"{len(statements)} tables created from ddl.sql")
@@ -216,12 +235,58 @@ def step_tenant(conn) -> None:
         log(f"ANALYTICS.{table}: tenant_id derived in {time.time() - started:.0f}s, {missing} rows without one")
 
 
-def grant_audit_writer(cur) -> bool:
+def query_log_ddl() -> str:
+    """The query log's CREATE TABLE from ddl.sql, as one that keeps a table already there."""
+    ddl = (HERE / "ddl.sql").read_text(encoding="utf-8")
+    stmt = re.search(r"CREATE TABLE CITYPULSE_AUDIT\.QUERY_LOG .*?\n\);", ddl, re.S).group(0)
+    return stmt.replace("CREATE TABLE ", "CREATE TABLE IF NOT EXISTS ", 1)
+
+
+def loader_owned(cur) -> list[str]:
+    """
+    The audit tables whose grants are the loader's to change: all of them,
+    until audit_owner.sql has given them to SYSADMIN.
+
+    Asked before every GRANT and REVOKE on them. On a table another role owns
+    a GRANT is refused, and a REVOKE is worse: Snowflake answers "Statement
+    executed successfully. 0 objects affected." and takes nothing away.
+    """
+    owners = dict(run(cur, f"""
+        SELECT table_name, table_owner FROM {DATABASE}.INFORMATION_SCHEMA.TABLES
+        WHERE table_schema = 'CITYPULSE_AUDIT'"""))
+    return [t for t in AUDIT_TABLES if owners.get(t, LOADER) == LOADER]
+
+
+def for_the_owner(cur, verb: str, why: str) -> str | None:
+    """
+    What to tell the operator when an audit step cannot do its work because
+    the audit tables are no longer the loader's, or None while they are.
+
+    :param verb: GRANT or REVOKE, of the INSERT on both tables.
+    """
+    owned = loader_owned(cur)
+    if len(owned) == len(AUDIT_TABLES):
+        return None
+    to = "TO" if verb == "GRANT" else "FROM"
+    statements = "\n".join(
+        f"    {verb} INSERT ON TABLE {DATABASE}.CITYPULSE_AUDIT.{table} {to} ROLE {role};"
+        for role in ("CITYPULSE_RO", LOGIN_ROLE) for table in AUDIT_TABLES
+    )
+    moved = " and ".join(t for t in AUDIT_TABLES if t not in owned)
+    return (f"{moved} no longer belong{'s' if ' and ' not in moved else ''} to {LOADER} (audit_owner.sql): "
+            f"{why} Nothing was changed. As the owner, in Snowsight "
+            f"(the {LOGIN_ROLE} lines only where the account has that role):\n{statements}")
+
+
+def grant_audit_writer(cur, tables: T.Sequence[str] = AUDIT_TABLES) -> bool:
     """
     Give the writer role what an audit INSERT needs, and nothing to read:
     no SELECT anywhere, no USAGE on ANALYTICS, no place in the row access
     policy. Warehouse USAGE is the admin's to grant (bootstrap.sql.template).
 
+    :param tables: The audit tables to grant the INSERT on: those the loader
+        still owns (:func:`loader_owned`). On the others the writer kept its
+        INSERT when they changed hands.
     :return: False when the account has no such role, and nothing was granted.
     """
     try:
@@ -231,21 +296,21 @@ def grant_audit_writer(cur) -> bool:
             raise
         return False
     run(cur, f"GRANT USAGE ON SCHEMA {DATABASE}.CITYPULSE_AUDIT TO ROLE {AUDIT_WRITER}")
-    for table in AUDIT_TABLES:
+    for table in tables:
         run(cur, f"GRANT INSERT ON TABLE {DATABASE}.CITYPULSE_AUDIT.{table} TO ROLE {AUDIT_WRITER}")
     return True
 
 
-def login_role_audit_insert(cur, verb: str) -> bool:
+def login_role_audit(cur, verb: str, privilege: str = "INSERT", tables: T.Sequence[str] = AUDIT_TABLES) -> bool:
     """
-    GRANT the scoped login role its INSERT on the audit tables, or REVOKE it.
+    GRANT the scoped login role a privilege on the audit tables, or REVOKE it.
 
     :return: False when the account has no such role, and nothing was done.
     """
     to = "TO" if verb == "GRANT" else "FROM"
     try:
-        for table in AUDIT_TABLES:
-            run(cur, f"{verb} INSERT ON TABLE {DATABASE}.CITYPULSE_AUDIT.{table} {to} ROLE {LOGIN_ROLE}")
+        for table in tables:
+            run(cur, f"{verb} {privilege} ON TABLE {DATABASE}.CITYPULSE_AUDIT.{table} {to} ROLE {LOGIN_ROLE}")
     except snowflake.connector.errors.ProgrammingError as e:
         if "does not exist" not in str(e):
             raise
@@ -259,12 +324,15 @@ def step_audit_revoke(conn) -> None:
     able to write. Refused while nothing else could write the audit tables.
     """
     cur = conn.cursor()
+    refusal = for_the_owner(cur, "REVOKE", "a REVOKE from here reports success and takes nothing away.")
+    if refusal:
+        sys.exit(refusal)
     if not grant_audit_writer(cur):
         sys.exit(f"The account has no {AUDIT_WRITER} role: revoking would leave nobody able to "
                  "write the audit tables. Nothing was revoked.")
     for table in AUDIT_TABLES:
         run(cur, f"REVOKE INSERT ON TABLE {DATABASE}.CITYPULSE_AUDIT.{table} FROM ROLE CITYPULSE_RO")
-    roles = "CITYPULSE_RO" + (f" and {LOGIN_ROLE}" if login_role_audit_insert(cur, "REVOKE") else "")
+    roles = "CITYPULSE_RO" + (f" and {LOGIN_ROLE}" if login_role_audit(cur, "REVOKE") else "")
     log(f"{roles} no longer hold{'' if ' and ' in roles else 's'} INSERT on {' or '.join(AUDIT_TABLES)}; "
         f"{AUDIT_WRITER} does. Check with `agent-app check-audit-role`.")
 
@@ -272,9 +340,12 @@ def step_audit_revoke(conn) -> None:
 def step_audit_restore(conn) -> None:
     """The rollback: CITYPULSE_RO (and the scoped login role) may write the audit tables again."""
     cur = conn.cursor()
+    refusal = for_the_owner(cur, "GRANT", "a GRANT from here is refused.")
+    if refusal:
+        sys.exit(refusal)
     for table in AUDIT_TABLES:
         run(cur, f"GRANT INSERT ON TABLE {DATABASE}.CITYPULSE_AUDIT.{table} TO ROLE CITYPULSE_RO")
-    roles = "CITYPULSE_RO" + (f" and {LOGIN_ROLE}" if login_role_audit_insert(cur, "GRANT") else "")
+    roles = "CITYPULSE_RO" + (f" and {LOGIN_ROLE}" if login_role_audit(cur, "GRANT") else "")
     log(f"{roles} hold{'' if ' and ' in roles else 's'} INSERT on {' and '.join(AUDIT_TABLES)} again.")
 
 
@@ -289,9 +360,10 @@ def step_secure(conn) -> None:
         run(cur, f"GRANT SELECT ON ALL TABLES IN SCHEMA {DATABASE}.ANALYTICS TO ROLE {role}")
     run(cur, f"GRANT USAGE ON SCHEMA {DATABASE}.CITYPULSE_AUDIT TO ROLE CITYPULSE_RO")
 
-    # The feedback table, next to the query log. IF NOT EXISTS, and here
-    # rather than in ddl.sql: the model step replaces every table it creates,
-    # and a reload must not throw away what users said about the answers.
+    # The query log and the feedback table. IF NOT EXISTS, and here rather
+    # than in the model step, which replaces every table it creates: a reload
+    # must not throw away who asked what, or what users said about the answers.
+    run(cur, query_log_ddl())
     run(cur, """CREATE TABLE IF NOT EXISTS CITYPULSE_AUDIT.FEEDBACK (
         feedback_id VARCHAR PRIMARY KEY,
         session_id VARCHAR,
@@ -303,22 +375,32 @@ def step_secure(conn) -> None:
         question VARCHAR,
         answer VARCHAR
     )""")
-    # CITYPULSE_RO reads both (`agent-app feedback` drafts from them). Who
-    # writes them depends on whether the account has the writer role yet.
-    for table in AUDIT_TABLES:
-        run(cur, f"GRANT SELECT ON TABLE {DATABASE}.CITYPULSE_AUDIT.{table} TO ROLE CITYPULSE_RO")
-    if grant_audit_writer(cur):
+    # Nobody a user's SQL runs as reads them: every question every user asked
+    # is in there, and only the guard stood between the model's SQL and it.
+    # The operator's tools read them as the loader (`agent-app feedback`,
+    # `check-audit-role`), through a grant of its own, so the read outlives
+    # the ownership (audit_owner.sql). Who writes them depends on whether the
+    # account has the writer role yet.
+    owned = loader_owned(cur)
+    for table in owned:
+        run(cur, f"GRANT SELECT ON TABLE {DATABASE}.CITYPULSE_AUDIT.{table} TO ROLE {LOADER}")
+        run(cur, f"REVOKE SELECT ON TABLE {DATABASE}.CITYPULSE_AUDIT.{table} FROM ROLE CITYPULSE_RO")
+    login_role_audit(cur, "REVOKE", "SELECT", owned)
+    if grant_audit_writer(cur, owned):
         # No INSERT for CITYPULSE_RO here, and none taken away: what it holds
         # stays until --step audit-revoke, so the agent keeps writing while
-        # it is still being moved to the writer role. A reload in that window
-        # replaces QUERY_LOG and its grants: --step audit-restore, then.
-        log(f"grants: CITYPULSE_RO = SELECT on ANALYTICS and the audit tables; {AUDIT_WRITER} = "
-            "INSERT on QUERY_LOG and FEEDBACK; demo role = SELECT on ANALYTICS")
+        # it is still being moved to the writer role.
+        log(f"grants: CITYPULSE_RO = SELECT on ANALYTICS; {AUDIT_WRITER} = INSERT on QUERY_LOG and "
+            f"FEEDBACK; {LOADER} = SELECT on both; demo role = SELECT on ANALYTICS")
     else:
-        for table in AUDIT_TABLES:
+        for table in owned:
             run(cur, f"GRANT INSERT ON TABLE {DATABASE}.CITYPULSE_AUDIT.{table} TO ROLE CITYPULSE_RO")
         log(f"grants: CITYPULSE_RO = SELECT on ANALYTICS + INSERT on QUERY_LOG and FEEDBACK (the account "
-            f"has no {AUDIT_WRITER} role); demo role = SELECT on ANALYTICS")
+            f"has no {AUDIT_WRITER} role); {LOADER} = SELECT on both; demo role = SELECT on ANALYTICS")
+    if len(owned) < len(AUDIT_TABLES):
+        moved = " and ".join(t for t in AUDIT_TABLES if t not in owned)
+        log(f"{moved}: owned by another role (audit_owner.sql), so the grants on "
+            f"{'them' if ' and ' in moved else 'it'} were left as they are")
 
     # Which restricted roles may see which tenants. The internal roles see all
     # 120 (cross_tenant_internal); anyone else sees only mapped rows.
