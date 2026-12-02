@@ -326,7 +326,9 @@ def answer(
 
     def finish(output: WarehouseQueryOutput) -> WarehouseQueryOutput:
         said = warnings + ([output.warning] if output.warning else [])
-        if scoped and output.status == "ok":
+        # An empty result too, and that one most of all: the question that
+        # names another tenant comes back with no rows at all.
+        if scoped and output.status in ("ok", "empty"):
             said.append(SCOPED_NOTE)
         if said and " ".join(said) != output.warning:
             output = output.model_copy(update={"warning": " ".join(said)})
