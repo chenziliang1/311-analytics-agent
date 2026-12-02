@@ -27,6 +27,30 @@ _DATE = re.compile(r"\b\d{4}-\d{2}(?:-\d{2})?\b")
 #: A year on its own: the data's own years, never a result.
 _YEAR = re.compile(r"(?:19|20)\d{2}")
 _FENCED_SQL = re.compile(r"```sql.*?```", re.S | re.I)
+#: Where one sentence ends and the next begins, with any emphasis that closes
+#: around it. "30.5" ends nothing.
+_SENTENCE_END = re.compile(r"(?<=[.!?])[*_\"')]*\s+|\n")
+#: How a question put to the user starts, after any list marker or emphasis.
+_QUESTION_START = re.compile(
+    r"[\s>*_#-]*(?:\d+[.)]\s+)?[*_]*(?:do|does|did|would|should|shall|could|can|is|are|was|were|which|what|when|"
+    r"how|or|and|want|need|prefer|interested)\b",
+    re.I,
+)
+
+
+def _without_questions(text: str) -> str:
+    """
+    ``text`` without the questions it puts to the user: "Do you mean the last
+    30 days or the last 90?" offers a choice and states nothing. A sentence
+    counts only if it starts like a question and ends in a question mark, so
+    "North made 987, right?" is still a statement about 987.
+    """
+    kept = [
+        sentence
+        for sentence in _SENTENCE_END.split(text)
+        if not (sentence.rstrip(" \t\"'*_)").endswith("?") and _QUESTION_START.match(sentence))
+    ]
+    return "\n".join(kept)
 
 
 #: What can follow a number and change its size: "150K", "1.2 million".
@@ -120,10 +144,10 @@ _DERIVATION_EXTRAS = 60
 class _Derivations:
     """
     Every number that is one step of arithmetic on two known values: a
-    difference, a sum, a ratio, or a share, in units or as a percentage.
-    "3.2 times as many", "20.4 points lower" and "64% of them" are the agent
-    doing its job, not inventing; what is left after this is a number from
-    nowhere.
+    difference, a sum, a ratio, a share, or a change measured against where
+    it started, in units or as a percentage. "3.2 times as many", "20.4
+    points lower", "64% of them" and "up 25%" are the agent doing its job,
+    not inventing; what is left after this is a number from nowhere.
 
     Built once per answer, on the first number that needs it, and sorted: an
     answer with a dozen numbers then costs a dozen lookups, not a dozen
@@ -141,10 +165,12 @@ class _Derivations:
             for i, a in enumerate(self._pool):
                 for b in self._pool[i + 1:]:
                     out += [a - b, b - a, a + b]
+                    # A ratio, and the change it is: from 400 to 500 is
+                    # 1.25 times, "up 25%"; back again is "down 20%".
                     if b:
-                        out.append(a / b)
+                        out += [a / b, a / b - 1, 1 - a / b]
                     if a:
-                        out.append(b / a)
+                        out += [b / a, b / a - 1, 1 - b / a]
             self._sorted = sorted(out)
         return self._sorted
 
@@ -198,7 +224,9 @@ def unsupported_numbers(
     they are shown with.
 
     Skipped as never data: anything inside a ```sql block, dates and bare
-    years ("May 2026"), small whole numbers (list sizes, day counts, ranks).
+    years ("May 2026"), small whole numbers (list sizes, day counts, ranks),
+    and a question the agent asks back ("the last 30 days or the last 90?"),
+    which offers a choice and states nothing.
 
     :param tool_values: What the queries returned. A number is accounted for
         when it is one of these or one step of arithmetic on two of them.
@@ -213,7 +241,7 @@ def unsupported_numbers(
     """
     known = [n for n in (as_number(v) for v in tool_values) if n is not None]
     totals = list(totals)
-    text = _DATE.sub(" ", _FENCED_SQL.sub(" ", answer))
+    text = _without_questions(_DATE.sub(" ", _FENCED_SQL.sub(" ", answer)))
     asked = set(_NUMBER.findall(question)) | set(_NUMBER.findall(handed))
     theirs = stated_numbers(question)
     given = [*known, *totals, *theirs, *stated_numbers(handed), *stated]

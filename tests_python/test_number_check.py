@@ -149,6 +149,26 @@ def test_what_an_earlier_turns_query_stated_is_evidence():
     assert unverified_numbers(follow_up, [], ["And now?"], earlier_stated=turn_stated(first)) == []
 
 
+def test_a_change_measured_against_where_it_started_is_one_step():
+    results = [query([["jan", 400], ["feb", 500]])]
+    assert unverified_numbers("Up 25% from 400 in January to 500 in February.", results) == []
+    assert unverified_numbers("Back to 400 would be a 20% drop.", results) == []
+    assert unverified_numbers("Up 35% from 400 to 500.", results) == ["35%"]
+
+
+def test_a_question_put_to_the_user_states_nothing():
+    """The agent asking which window is meant is not the agent claiming 90 of anything."""
+    asked = "Do you mean the last 30 days, the last 90 days, or the last 12 months?"
+    assert unverified_numbers(asked, []) == []
+    assert unverified_numbers("**Which period: the last 90 days or the last 180?** I can do either.", []) == []
+    # What is stated next to the question still is.
+    assert unverified_numbers("Total was 5,555. Did you want the last 90 days instead?", []) == ["5,555"]
+    assert unverified_numbers("The rate is 30.5 across 900 rows. Is 120 days ok?", []) == ["30.5", "900"]
+    # A statement with a question mark on it is a statement.
+    assert unverified_numbers("North made 987, right?", []) == ["987"]
+    assert unverified_numbers("North made 987 widgets: is that what you expected?", []) == ["987"]
+
+
 def test_the_agents_own_instructions_are_not_data():
     assert unverified_numbers("I answer questions about 311 requests.", []) == ["311"]
     assert unverified_numbers("I answer questions about 311 requests.", [], instructions="You analyse 311 data.") == []
