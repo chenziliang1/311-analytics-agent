@@ -28,6 +28,7 @@ from citypulse_infra.stacks import (  # noqa: E402
     GithubDeployStack,
     McpRuntimeStack,
     ObservabilityStack,
+    SCOPE_SETTINGS,
     SecretsStack,
 )
 
@@ -120,14 +121,70 @@ def test_tenant_scope_is_stated_per_deployment_and_only_where_the_warehouse_is(t
         McpRuntimeStack(app, "M1", secrets=secrets, env=env)
     with pytest.raises(ValueError, match="neither 'on' nor 'off'"):
         McpRuntimeStack(app, "M2", secrets=secrets, tenant_scope="OFF ", env=env)
-    scoped = Template.from_stack(McpRuntimeStack(app, "M3", secrets=secrets, tenant_scope="on", env=env))
-    assert runtime(scoped)["EnvironmentVariables"]["TENANT_SCOPE"] == "on"
+    # "on" goes with who is scoped to what, and "off" with nothing: either
+    # alone is a runtime that refuses everyone or does not start.
+    with pytest.raises(ValueError, match="refuses every user"):
+        McpRuntimeStack(app, "M3", secrets=secrets, tenant_scope="on", env=env)
+    settings = {"TENANT_DEFAULT_ROLE": "SHOP_TENANT", "TENANT_INTERNAL_USERS": "ada"}
+    with pytest.raises(ValueError, match="says nobody is scoped"):
+        McpRuntimeStack(app, "M4", secrets=secrets, tenant_scope="off", scope_settings=settings, env=env)
+    # Names only: a key under any name is not a setting this takes.
+    with pytest.raises(ValueError, match="SNOWFLAKE_PRIVATE_KEY"):
+        McpRuntimeStack(
+            app, "M5", secrets=secrets, tenant_scope="on", scope_settings={**settings, "SNOWFLAKE_PRIVATE_KEY": "x"}, env=env
+        )
+    scoped = runtime(Template.from_stack(
+        McpRuntimeStack(app, "M6", secrets=secrets, tenant_scope="on", scope_settings=settings, env=env)
+    ))["EnvironmentVariables"]
+    assert scoped["TENANT_SCOPE"] == "on"
+    assert {k: scoped[k] for k in settings} == settings
+    assert not [name for name in SCOPE_SETTINGS if "KEY" in name or "PASS" in name]
+
+
+def test_the_deployment_scopes_its_visitors_and_the_agent_starts_with_what_it_says(monkeypatch):
+    """
+    What infra/app.py deploys, read by the configuration the container reads
+    it with: it has to start, answer a visitor as one tenant's role, and keep
+    the role that sees every tenant on a connection the visitor's never is.
+    """
+    from agent_app.canary import CANARY_USER
+    from agent_app.config import Config
+    from agent_app.deployment import deployed_scope
+
+    scope, settings = deployed_scope()
+    assert scope == "on"
+    assert set(settings) <= SCOPE_SETTINGS
+
+    monkeypatch.setenv("WAREHOUSE", "snowflake")
+    monkeypatch.setenv("TENANT_SCOPE", scope)
+    for name in SCOPE_SETTINGS:
+        monkeypatch.setenv(name, settings.get(name, ""))
+    # The two keys come from the database secret; any text stands for them here.
+    monkeypatch.setenv("SNOWFLAKE_PRIVATE_KEY", "the login user's key")
+    monkeypatch.setenv("SNOWFLAKE_ANALYST_PRIVATE_KEY", "the analysts' user's key")
+    config = Config.new_from_env_var()
+    access = config.tenant_access
+
+    # The connection itself sees no tenant; the analysts' role is another user's.
+    assert (access.login_role, access.internal_role) == ("CITYPULSE_LOGIN", "CITYPULSE_ANALYST")
+    assert access.internal_connection and config.snowflake_analyst_user != config.snowflake_user
+    for visitor in ("anonymous", "someone-who-signed-in", ""):
+        decision = access.role_for(visitor)
+        assert (decision.role, decision.internal, decision.refused) == ("CITYPULSE_TENANT_DEMO", False, None), visitor
+    # The canary's figures count every tenant, so its login is named internal.
+    for analyst in (CANARY_USER, "chenziliang1"):
+        decision = access.role_for(analyst)
+        assert (decision.role, decision.internal, decision.refused) == ("CITYPULSE_ANALYST", True, None), analyst
+    # Logins are matched as written: no near miss is an analyst.
+    assert not access.role_for("Canary").internal
 
 
 def test_the_deployment_and_every_workflow_that_queries_say_what_scope_is():
     """The other places the agent runs with warehouse credentials: each has to say it too."""
+    from agent_app.deployment import deployed_scope
+
     root = Path(__file__).resolve().parents[1]
-    assert 'tenant_scope="off"' in (root / "infra" / "app.py").read_text()
+    assert deployed_scope()[0] == "on"
     for workflow in sorted((root / ".github" / "workflows").glob("*.yml")):
         text = workflow.read_text()
         if "SNOWFLAKE_PRIVATE_KEY" in text:
@@ -317,8 +374,17 @@ def test_the_tenant_scope_workflow_maps_the_logins_the_check_asks_as():
     assert set(env) == {"SNOWFLAKE_PRIVATE_KEY", "TENANT_SCOPE", "TENANT_ROLE_MAP", "TENANT_INTERNAL_USERS"}
     # A failed check must fail the step: the pipe into tee would otherwise hide it.
     steps = {s.get("name"): s for s in workflow["jobs"]["check"]["steps"]}
-    for name in ("Ask the tool as three users", "The warehouse tests"):
+    for name in ("Ask the tool as three users", "Ask again as the deployment answers a visitor", "The warehouse tests"):
         assert "set -o pipefail" in steps[name]["run"], name
+    # The second pass maps its users the way the deployment does: nobody by
+    # name, and the role infra/app.py gives a login it does not know.
+    from agent_app.deployment import deployed_scope
+
+    again = steps["Ask again as the deployment answers a visitor"]
+    _, deployed = deployed_scope()
+    assert again["env"] == {"TENANT_ROLE_MAP": "", "TENANT_DEFAULT_ROLE": deployed["TENANT_DEFAULT_ROLE"]}
+    assert "TENANT_ROLE_MAP" not in deployed and "tee -a scope.log" in again["run"]
+    assert "infra/app.py" in workflow[True]["pull_request"]["paths"]
     # pytest is an extra: a plain sync installs the app and not the tests' runner.
     assert "--extra test" in steps["Install"]["run"]
     assert scope_check.HOW_TO.endswith(

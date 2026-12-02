@@ -792,6 +792,37 @@ class TestTenantScope:
         out = answer(dataclasses.replace(deps, internal_engine=None), "how many widgets", user_id="bo")
         assert out.status == "blocked" and "analysts' connection is not set up" in out.warning and len(ran) == 2
 
+    def test_a_tenants_answer_says_other_tenants_are_not_in_it_and_nobody_elses_does(self, engine, registry, fetches):
+        """A count of another tenant's rows comes back 0; the note keeps that from being answered as "none"."""
+        from agent_app.mcp_server.warehouse import SCOPED_NOTE
+        from agent_app.tenant_access import TenantAccess
+
+        count = sql("SELECT COUNT(*) AS n FROM widget")
+        deps = dataclasses.replace(
+            make_deps(engine, registry, ScriptedWriter(count, count, count, count, count), []),
+            tenant_access=TenantAccess(
+                internal_role="SHOP_ANALYST", login_role="SHOP_LOGIN", default_role="SHOP_PLANT_NORTH",
+                internal_users=frozenset({"bo"}),
+            ),
+        )
+        # Mapped by name or by the default: both are a tenant's users.
+        for visitor in ("ada", ""):
+            out = answer(deps, "how many widgets", user_id=visitor)
+            assert out.status == "ok" and fetches[-1] == ("SHOP_PLANT_NORTH", "SHOP_LOGIN")
+            assert out.warning == SCOPED_NOTE
+        # The analyst switches role too, to the one that sees every tenant: nothing is missing from the answer.
+        out = answer(deps, "how many widgets", user_id="bo")
+        assert out.status == "ok" and fetches[-1] == ("SHOP_ANALYST", "SHOP_LOGIN") and out.warning is None
+        # It goes after what the answer already had to say, and not on an answer that ran nothing.
+        told = answer(deps, "how many widgets", requested_dimensions=["owner_name"], user_id="ada")
+        assert told.warning.startswith("Residents' personal data") and told.warning.endswith(SCOPED_NOTE)
+        refused = dataclasses.replace(deps, verify_role=lambda role: "it sees every tenant")
+        out = answer(refused, "how many widgets", user_id="ada")
+        assert out.status == "blocked" and SCOPED_NOTE not in out.warning
+        # Where nobody is scoped, nobody is told they are.
+        everyone = self.scoped_deps(engine, registry, ScriptedWriter(count), [], unscoped=True)
+        assert answer(everyone, "how many widgets", user_id="ada").warning is None
+
     def test_a_user_mapped_to_the_service_role_is_refused_not_run_unscoped(self, engine, registry, fetches):
         """The misconfiguration this guards: one row naming the role that sees every tenant."""
         writer, log = ScriptedWriter(sql("SELECT COUNT(*) AS n FROM widget")), []

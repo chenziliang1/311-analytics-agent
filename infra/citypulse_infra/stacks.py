@@ -31,6 +31,21 @@ from .runtime import METRICS_NAMESPACE, AgentCoreRuntime, agent_image
 LLM_SECRET_KEYS = ["ANTHROPIC_API_KEY"]
 DB_SECRET_KEYS = ["DB_HOST", "DB_PORT", "DB_USER", "DB_PASS", "DB_NAME"]
 
+#: What a deployment that scopes its users says about them, in the tools
+#: runtime's environment: who logs in, as which role, and which role each
+#: login's queries run as (.env.defaults has the meaning of each). Names
+#: only. The keys of the users named here travel in the database secret.
+SCOPE_SETTINGS = frozenset({
+    "SNOWFLAKE_USER",
+    "SNOWFLAKE_ROLE",
+    "SNOWFLAKE_ANALYST_USER",
+    "TENANT_INTERNAL_ROLE",
+    "TENANT_INTERNAL_USERS",
+    "TENANT_ROLE_MAP",
+    "TENANT_DEFAULT_ROLE",
+    "TENANT_ROLE_TABLE",
+})
+
 #: The spend counters' table. The same string is DYNAMODB_TABLE_NAME_QUOTA in
 #: .env.defaults; a test holds the two together.
 QUOTA_TABLE_NAME = "citypulse-quota"
@@ -71,21 +86,40 @@ class McpRuntimeStack(Stack):
     has no default: .env.defaults does not set it either, so a runtime that
     reaches the warehouse without it refuses every query instead of running
     every user as the service role. Whoever adds a deployment has to say which.
+
+    ``scope_settings`` is what "on" goes with (SCOPE_SETTINGS): "on" with
+    nothing beside it refuses every user, and "off" with a map beside it does
+    not start, so both fail here, at synth, and not in a running container.
     """
 
     def __init__(
-        self, scope: Construct, id: str, *, secrets: SecretsStack, tenant_scope: str, **kwargs
+        self,
+        scope: Construct,
+        id: str,
+        *,
+        secrets: SecretsStack,
+        tenant_scope: str,
+        scope_settings: dict[str, str] | None = None,
+        **kwargs,
     ):
         super().__init__(scope, id, **kwargs)
         if tenant_scope not in ("off", "on"):
             raise ValueError(f"tenant_scope {tenant_scope!r} is neither 'on' nor 'off'")
+        settings = dict(scope_settings or {})
+        unknown = sorted(set(settings) - SCOPE_SETTINGS)
+        if unknown:
+            raise ValueError(f"scope_settings has {', '.join(unknown)}: not one of {', '.join(sorted(SCOPE_SETTINGS))}")
+        if tenant_scope == "off" and settings:
+            raise ValueError("tenant_scope 'off' says nobody is scoped; scope_settings says who is. One of the two is wrong")
+        if tenant_scope == "on" and not settings:
+            raise ValueError("tenant_scope 'on' with no scope_settings refuses every user: say who runs as which role")
         self.mcp = AgentCoreRuntime(
             self,
             "Mcp",
             runtime_name="citypulse_mcp",
             protocol="MCP",
             image=agent_image(self, "Image"),
-            environment={"AGENT_APP_ROLE": "mcp", "TENANT_SCOPE": tenant_scope},
+            environment={"AGENT_APP_ROLE": "mcp", "TENANT_SCOPE": tenant_scope, **settings},
             # The writer needs the model key; only this runtime sees the database.
             secrets=[secrets.db, secrets.llm],
             description="CityPulse 311 Lens data tools (warehouse_query, visualize)",

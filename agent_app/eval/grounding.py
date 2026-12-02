@@ -68,14 +68,24 @@ def _derived(value: float, decimals: int, is_percent: bool, known: list[float]) 
     return False
 
 
-def answer_states(answer: str, value: float) -> bool:
+def answer_states(answer: str, value: float, skip_dates: bool = False) -> bool:
     """
     Whether ``answer`` shows ``value`` at any rounding it uses: "12.3%" states
     0.1234 and "1,234" states 1234.2. The canary's question: did the agent
     say the figure the semantic layer computes?
+
+    :param skip_dates: Leave out dates and bare years, as
+        :func:`unsupported_numbers` does. For asking whether a figure that
+        must *not* be there is: "through November 2026" does not state a
+        count of 2,026. The price is that a count which looks like a year
+        cannot be found this way.
     """
     text = _FENCED_SQL.sub(" ", answer or "")
+    if skip_dates:
+        text = _DATE.sub(" ", text)
     for token in _NUMBER.findall(text):
+        if skip_dates and _YEAR.fullmatch(token):
+            continue
         shown = as_number(token.rstrip("%"))
         if shown is None:
             continue
