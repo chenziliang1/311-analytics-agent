@@ -7,6 +7,7 @@ The live answer check, against a fictional widget shop.
 import pytest
 
 from agent_app.chat import ChatResult
+from agent_app.eval.grounding import stated_numbers
 from agent_app.number_check import (
     BLOCK,
     WARN,
@@ -167,6 +168,31 @@ def test_a_question_put_to_the_user_states_nothing():
     # A statement with a question mark on it is a statement.
     assert unverified_numbers("North made 987, right?", []) == ["987"]
     assert unverified_numbers("North made 987 widgets: is that what you expected?", []) == ["987"]
+
+
+def test_a_number_the_user_wrote_out_is_theirs_too():
+    """Seen live: "the last ninety days" in the question, "90" in the answer, and an answer held back for it."""
+    results = [query([["all", 2843]])]
+    answer = "2,843 widgets were made in the last 90 days."
+    assert unverified_numbers(answer, results, ["How many widgets lately?"]) == ["90"]
+    assert unverified_numbers(answer, results, ["How many widgets in the last 90 days?"]) == []
+    assert unverified_numbers(answer, results, ["How many widgets in the last ninety days?"]) == []
+    longer = "None of the 250 plants made 1,005, and 90% made fewer than 120."
+    asked = ["Of our two hundred and fifty plants, did any make one thousand and five? Do ninety percent stay under "
+             "a hundred and twenty?"]
+    assert unverified_numbers(longer, [], asked) == []
+    # A share may be taken against it, as against one written in digits.
+    assert unverified_numbers("That is 71.1 a line.", results, ["Split across our forty lines?"]) == []
+    assert stated_numbers("between ninety and one hundred twenty days, in twenty twenty-six") == [90.0, 120.0, 20.0, 26.0]
+
+
+def test_words_that_only_look_like_a_number_are_not_one():
+    results = [query([["north", 1204], ["south", 980], ["east", 700]])]
+    # "which one" is not a 1 to add to what came back.
+    assert unverified_numbers("North made 1,205.", results, ["Which one made the most?"]) == ["1,205"]
+    assert unverified_numbers("North made 1,205.", results, ["And with 1 more?"]) == []
+    assert unverified_numbers("About 1,000 widgets.", [], ["Thousands of widgets, or a few hundred?"]) == ["1,000"]
+    assert stated_numbers("someone made hundreds, nobody a hundredth") == []
 
 
 def test_the_agents_own_instructions_are_not_data():
