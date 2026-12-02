@@ -24,7 +24,9 @@ CREATE WAREHOUSE IF NOT EXISTS CITYPULSE_WH
 
 CREATE DATABASE IF NOT EXISTS CITYPULSE_311;
 
--- CITYPULSE_LOADER owns the database and builds everything in it.
+-- CITYPULSE_LOADER owns the database and builds everything in it, until
+-- schema_owner.sql (run once the load has made the audit schema) gives the
+-- database and that schema to SYSADMIN.
 -- CITYPULSE_RO is what the agent's queries run as: SELECT on ANALYTICS and
 -- nothing to write (granted by the loader once the objects exist).
 -- CITYPULSE_AUDIT_WRITER is what the agent writes its query log and feedback

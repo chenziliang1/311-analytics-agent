@@ -11,9 +11,10 @@
 -- Not a load.py step: a role cannot give a table to a role it does not hold,
 -- and the loader has no MANAGE GRANTS on purpose.
 --
--- What it does not cover: the loader still owns the schema and the database,
--- and can drop either whole. That is loud (every audit write fails, and the
--- first one trips an alarm), where an edited row was silent.
+-- What it does not cover: the loader still owns the schema and the database.
+-- It can drop either whole, which is loud (every audit write fails, and the
+-- first one trips an alarm), and it can swap another schema into the audit
+-- schema's place, which is not. schema_owner.sql, run after this, takes both.
 
 USE ROLE ACCOUNTADMIN;
 
