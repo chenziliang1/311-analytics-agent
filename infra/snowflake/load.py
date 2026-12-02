@@ -44,6 +44,9 @@ it was granted. audit_owner.sql (an admin runs it once, after `secure`) gives
 the query log and feedback to SYSADMIN; from then on the loader reads them and
 their grants are no longer its to change, so `secure` leaves those alone and
 the two audit steps print the statements for the admin instead.
+schema_owner.sql (once, after that) does the same for the audit schema and
+the database, and grants the loader what the steps here ask of each: USAGE it
+may pass on, CREATE SCHEMA on the one and CREATE TABLE in the other.
 
 Runs as CITYPULSE_LOADER_SVC with the key bootstrap.py generated. Idempotent:
 each step replaces what it builds.

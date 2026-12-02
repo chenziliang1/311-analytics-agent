@@ -301,6 +301,54 @@ class TestAuditOwner:
         assert not any(re.search(r"CITYPULSE_(RO|LOGIN|ANALYST|TENANT)|INSERT|UPDATE|DELETE|ALL ", s) for s in grants)
 
 
+class TestSchemaOwner:
+    """The admin's SQL that takes the audit schema and the database from the loader: static, run once."""
+
+    SCHEMA = f"SCHEMA {load.DATABASE}.CITYPULSE_AUDIT"
+    DATABASE = f"DATABASE {load.DATABASE}"
+
+    @pytest.fixture
+    def statements(self):
+        sql = (SNOWFLAKE_DIR / "schema_owner.sql").read_text(encoding="utf-8")
+        assert "{{" not in sql
+        return [" ".join(s.split()) for s in re.sub(r"--[^\n]*", "", sql).split(";") if s.strip()]
+
+    def test_both_go_to_sysadmin_and_keep_their_grants(self, statements):
+        """Without COPY CURRENT GRANTS the agent's USAGE on both would go with the old owner."""
+        given = [s for s in statements if s.startswith("GRANT OWNERSHIP")]
+        assert given == [f"GRANT OWNERSHIP ON {on} TO ROLE SYSADMIN COPY CURRENT GRANTS" for on in (self.SCHEMA, self.DATABASE)]
+
+    def test_the_loader_is_first_granted_what_the_steps_ask_for(self, statements):
+        """
+        What load.py and scoped.py run against the two once neither is the
+        loader's: a GRANT of USAGE on each to another role, CREATE SCHEMA IF
+        NOT EXISTS, CREATE TABLE IF NOT EXISTS in the audit schema.
+        """
+        kept = [
+            f"GRANT USAGE ON {self.DATABASE} TO ROLE {load.LOADER} WITH GRANT OPTION",
+            f"GRANT CREATE SCHEMA ON {self.DATABASE} TO ROLE {load.LOADER}",
+            f"GRANT USAGE ON {self.SCHEMA} TO ROLE {load.LOADER} WITH GRANT OPTION",
+            f"GRANT CREATE TABLE ON {self.SCHEMA} TO ROLE {load.LOADER}",
+        ]
+        first = min(i for i, s in enumerate(statements) if s.startswith("GRANT OWNERSHIP"))
+        assert [s for s in statements[:first] if s.startswith("GRANT")] == kept
+
+    def test_it_grants_nothing_else(self, statements):
+        grants = [s for s in statements if s.startswith("GRANT")]
+        assert len(grants) == 6
+        # Nothing a user's SQL runs as, nothing on a table, and no way for the loader to take either back.
+        assert not any(re.search(r"CITYPULSE_(RO|LOGIN|ANALYST|TENANT|AUDIT_WRITER)|ON TABLE|MANAGE|ALL ", s) for s in grants)
+        assert not any("MANAGED ACCESS" in s for s in statements)
+
+    def test_every_statement_the_steps_run_on_the_two_is_one_of_those_kinds(self):
+        """A new kind of statement on the database or the audit schema needs a grant in the file first."""
+        source = "".join((SNOWFLAKE_DIR / name).read_text(encoding="utf-8") for name in ("load.py", "scoped.py"))
+        on_either = set(re.findall(r'"((?:GRANT|REVOKE|CREATE|ALTER|DROP)[A-Z ]*? (?:ON )?(?:DATABASE|SCHEMA)) ', source))
+        # ON ALL TABLES IN SCHEMA is a grant on tables, and those are ANALYTICS's, which stays the loader's.
+        on_either = {kind for kind in on_either if " IN SCHEMA" not in kind}
+        assert on_either == {"CREATE SCHEMA", "GRANT USAGE ON DATABASE", "GRANT USAGE ON SCHEMA"}
+
+
 class TestBootstrap:
     """Both admin files render, with a key for the audit user and nothing left to fill in."""
 

@@ -38,8 +38,8 @@ class Engine:
     the warehouse answers it with; anything else is accepted.
     """
 
-    def __init__(self, role, secondary="", errors=None):
-        self.role, self.secondary, self.errors = role, secondary, errors or {}
+    def __init__(self, role, secondary="", errors=None, owns=()):
+        self.role, self.secondary, self.errors, self.owns = role, secondary, errors or {}, owns
         self.statements, self.rollbacks = [], 0
 
     def connect(self):
@@ -63,6 +63,10 @@ class Engine:
         if "CURRENT_ROLE" in text:
             row = (self.role, json.dumps({"roles": self.secondary, "value": ""}))
             return types.SimpleNamespace(one=lambda: row)
+        for what in ("schema", "database"):
+            if f"{what}_owner" in text:
+                # As the catalog gives it: upper case, whatever the session's role was typed as.
+                return types.SimpleNamespace(scalar=lambda: self.role if what in self.owns else "SHOP_SYSADMIN")
         return types.SimpleNamespace(scalar=lambda: "2026-01-02 03:04:05")
 
 
@@ -83,13 +87,17 @@ def refusing_writes(role="SHOP_RO"):
     })
 
 
-def loader(owner=False):
-    """The operator's connection: an owner rewrites rows whatever it was granted, a reader is refused."""
+def loader(owner=False, owns=()):
+    """
+    The operator's connection: an owner rewrites rows whatever it was granted,
+    a reader is refused. ``owns`` is what the tables are in, the schema or the
+    database, where that is still the loader's.
+    """
     refused = {
         f"{verb} CITYPULSE_AUDIT.{table}": NO_REWRITE.format(table, verb.split()[0])
         for verb in ("UPDATE", "DELETE FROM") for table in ("QUERY_LOG", "FEEDBACK")
     }
-    return Engine("SHOP_LOADER", errors={} if owner else refused)
+    return Engine("SHOP_LOADER", errors={} if owner else refused, owns=owns)
 
 
 def writer(**kwargs):
@@ -156,11 +164,13 @@ class TestTheLoader:
         operator = loader()
         report = check_audit_role(refusing_writes(), writer(), "data.widget", operator_engine=operator)
         assert report.ok, render(report)
-        assert levels(report) == [PASS] * 14 + [NOTE]
+        assert levels(report) == [PASS] * 16 + [NOTE]
         text = render(report)
         assert "The operator connection runs as SHOP_LOADER, with no secondary roles" in text
         assert "SHOP_LOADER is refused an UPDATE on QUERY_LOG" in text
         assert "SHOP_LOADER is refused a DELETE on FEEDBACK" in text
+        assert "The audit schema is SHOP_SYSADMIN's, not SHOP_LOADER's" in text
+        assert "The database is SHOP_SYSADMIN's, not SHOP_LOADER's" in text
         # The one read of the log, and it is the loader's.
         assert "Newest QUERY_LOG row: 2026-01-02 03:04:05" in text
         assert text.endswith("The audit tables are as configured.")
@@ -179,6 +189,37 @@ class TestTheLoader:
         rewrites = [text for text, _ in operator.statements if text.startswith(("UPDATE", "DELETE"))]
         assert len(rewrites) == 4 and all(text.endswith("WHERE FALSE") for text in rewrites)
         assert operator.rollbacks == 4
+
+    @pytest.mark.parametrize("owns, said", [
+        ("schema", "SHOP_LOADER owns the audit schema: it can drop the schema, or swap another schema into its place"),
+        ("database", "SHOP_LOADER owns the database: it can drop the database"),
+    ])
+    def test_a_loader_that_owns_what_the_tables_are_in_fails_and_names_the_file(self, owns, said):
+        """No row of the log is its to change, and the log itself still is: to drop, or to put another where it was."""
+        report = check_audit_role(refusing_writes(), writer(), "data.widget", operator_engine=loader(owns=(owns,)))
+        assert not report.ok
+        text = render(report)
+        assert said in text and "infra/snowflake/schema_owner.sql" in text and text.endswith("1 to fix.")
+        # The four rewrites were refused all the same: this is the one thing left.
+        assert "audit_owner.sql" not in text
+
+    def test_who_owns_them_is_read_and_nothing_is_tried(self):
+        """The statements that would show what an owner can do are the ones that would do it."""
+        operator = loader(owns=("schema", "database"))
+        check_audit_role(refusing_writes(), writer(), "data.widget", operator_engine=operator)
+        asked = [text for text, _ in operator.statements if "_owner" in text]
+        assert len(asked) == 2 and all(text.startswith("SELECT") for text in asked)
+        assert not any(text.lstrip().upper().startswith(("DROP", "ALTER", "CREATE", "GRANT")) for text, _ in operator.statements)
+
+    def test_an_owner_it_cannot_be_told_fails(self):
+        operator = loader()
+        operator.errors["schema_owner"] = "Statement reached its timeout and was canceled."
+        report = check_audit_role(refusing_writes(), writer(), "data.widget", operator_engine=operator)
+        assert not report.ok
+        text = render(report)
+        assert "SHOP_LOADER could not be told who owns the audit schema: Statement reached its timeout" in text
+        # The other question is still asked.
+        assert "The database is SHOP_SYSADMIN's" in text
 
     def test_a_loader_that_cannot_read_the_log_fails(self):
         operator = loader()
@@ -314,6 +355,13 @@ class TestCommand:
         with pytest.raises(SystemExit) as exc:
             cli.Cli().check_audit_role()
         assert exc.value.code == 1 and "audit_owner.sql" in capsys.readouterr().out
+
+    def test_a_loader_that_still_owns_the_schema_exits_one(self, monkeypatch, capsys):
+        audit = writer(errors={"service_requests": NO_SUCH})
+        self.configure(monkeypatch, refusing_writes(), audit, operator=loader(owns=("schema",)))
+        with pytest.raises(SystemExit) as exc:
+            cli.Cli().check_audit_role()
+        assert exc.value.code == 1 and "schema_owner.sql" in capsys.readouterr().out
 
     def test_feedback_without_the_loaders_key_says_so_and_reads_nothing(self, monkeypatch):
         """The query role holds no SELECT on the votes: reading as it would be a privilege error with no hint."""

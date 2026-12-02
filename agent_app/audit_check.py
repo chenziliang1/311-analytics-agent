@@ -15,7 +15,9 @@ Two more, about who else reaches the log. The query role may still read it:
 every question every user asked, behind nothing but the guard. And the loader,
 which created the tables, may still own them, and an owner rewrites rows
 whatever it was granted. The second is tried on the operator's own connection,
-where a machine has the loader's key.
+where a machine has the loader's key. Who owns the schema and the database the
+tables are in is asked there too, and only asked: an owner of either can drop
+it, and a schema's owner can put another schema in its place.
 
 Everything it tries is rolled back, so it leaves no row and changes none. Run
 by hand (``agent-app check-audit-role``), never at startup.
@@ -50,6 +52,20 @@ REWRITES = {
         "UPDATE": "UPDATE CITYPULSE_AUDIT.FEEDBACK SET rating = rating WHERE FALSE",
         "DELETE": "DELETE FROM CITYPULSE_AUDIT.FEEDBACK WHERE FALSE",
     },
+}
+
+#: Who owns what the two tables are in, and what that owner can do to it
+#: without a privilege on either table. Read from the catalog and never tried:
+#: the statements that would show it are the ones that would do it.
+OWNERS = {
+    "audit schema": (
+        "SELECT schema_owner FROM INFORMATION_SCHEMA.SCHEMATA WHERE schema_name = 'CITYPULSE_AUDIT'",
+        "it can drop the schema, or swap another schema into its place",
+    ),
+    "database": (
+        "SELECT database_owner FROM INFORMATION_SCHEMA.DATABASES WHERE database_name = CURRENT_DATABASE()",
+        "it can drop the database, log and all",
+    ),
 }
 
 
@@ -145,7 +161,7 @@ def _check_session(engine, what: str, lines: list[Line]) -> str | None:
 
 
 def _check_operator(engine, lines: list[Line]) -> None:
-    """The loader: it reads the audit tables, and should be able to change no row of them."""
+    """The loader: it reads the audit tables, and should be able to change no row of them, nor own what they are in."""
     role = _check_session(engine, "The operator connection", lines)
     if role is None:
         return
@@ -159,6 +175,20 @@ def _check_operator(engine, lines: list[Line]) -> None:
                 lines.append(Line(PASS, f"{role} is refused {'an' if verb == 'UPDATE' else 'a'} {verb} on {table}"))
             else:
                 lines.append(Line(FAIL, f"{role}: the {verb} on {table} failed, and not for privileges: {error}"))
+    for what, (statement, can) in OWNERS.items():
+        try:
+            with engine.connect() as conn:
+                owner = conn.execute(sa.text(statement)).scalar()
+        except Exception as e:
+            lines.append(Line(FAIL, f"{role} could not be told who owns the {what}: {_message(e)}"))
+            continue
+        if not owner:
+            lines.append(Line(FAIL, f"{role} is shown no owner for the {what}: it holds nothing on it"))
+        elif str(owner).upper() == role.upper():
+            lines.append(Line(FAIL, f"{role} owns the {what}: {can}. "
+                                    "Run infra/snowflake/schema_owner.sql in Snowsight"))
+        else:
+            lines.append(Line(PASS, f"The {what} is {owner}'s, not {role}'s"))
     try:
         with engine.connect() as conn:
             newest = conn.execute(sa.text(NEWEST)).scalar()

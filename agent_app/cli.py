@@ -371,7 +371,8 @@ class Cli:
         On a machine with the loader's key it also tries the loader, which
         should read the tables and be refused an UPDATE and a DELETE: it is
         until infra/snowflake/audit_owner.sql has been run, because it owns
-        them.
+        them. And it asks who owns the schema and the database they are in:
+        the loader, until infra/snowflake/schema_owner.sql has been run.
 
         Every statement it tries is rolled back. Without SNOWFLAKE_AUDIT_ROLE
         it reports that the query role writes its own audit rows, and fails
