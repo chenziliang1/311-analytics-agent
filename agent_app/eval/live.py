@@ -194,8 +194,9 @@ def model_judge():  # pragma: no cover - calls a model
         provider=config.eval_judge_provider,
         model_id=config.eval_judge_model_id,
         # The writer's setting already knows whether this model takes a
-        # temperature; any other judge gets the reproducible 0.
-        temperature=config.sql_writer_temperature if same_as_writer else 0.0,
+        # temperature; any other judge has its own, the reproducible 0
+        # unless told otherwise.
+        temperature=config.sql_writer_temperature if same_as_writer else config.eval_judge_temperature,
         cache_conversation=False,
     )
 
