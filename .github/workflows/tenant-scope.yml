@@ -77,7 +77,7 @@ jobs:
           python-version: "3.12"
       - name: Install
         if: steps.secrets.outputs.run == 'true'
-        run: uv sync --locked
+        run: uv sync --locked --extra test  # pytest, for the warehouse tests below
       - name: Ask the tool as three users
         if: steps.secrets.outputs.run == 'true'
         run: |

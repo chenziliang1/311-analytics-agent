@@ -319,6 +319,8 @@ def test_the_tenant_scope_workflow_maps_the_logins_the_check_asks_as():
     steps = {s.get("name"): s for s in workflow["jobs"]["check"]["steps"]}
     for name in ("Ask the tool as three users", "The warehouse tests"):
         assert "set -o pipefail" in steps[name]["run"], name
+    # pytest is an extra: a plain sync installs the app and not the tests' runner.
+    assert "--extra test" in steps["Install"]["run"]
     assert scope_check.HOW_TO.endswith(
         f'TENANT_SCOPE=on TENANT_ROLE_MAP="{env["TENANT_ROLE_MAP"]}" TENANT_INTERNAL_USERS="{env["TENANT_INTERNAL_USERS"]}"'
     )
