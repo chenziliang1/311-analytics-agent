@@ -18,3 +18,4 @@ hallucination <= 5%, citation >= 70%, p95 <= 15s.
 | 2026-10-10 06:28 | anthropic/claude-sonnet-5-5 | anthropic/claude-sonnet-5-5 | anthropic/claude-sonnet-5-5 | all | 70 | 0 | 97.1% | 97.1% | 0.0% | 94.8% | 13.4 | self-graded judge, fast path on |
 | 2026-11-25 04:24 | anthropic/claude-sonnet-5-5 | anthropic/claude-sonnet-5-5 | anthropic/claude-sonnet-5-5 | all | 70 | 0 | 95.7% | 95.7% | 4.3% | 96.6% | 15.4 | self-graded judge, fast path on |
 | 2026-12-01 21:40 | anthropic/claude-sonnet-5-5 | anthropic/claude-sonnet-5-5 | anthropic/claude-sonnet-5-5 | all | 70 | 0 | 97.1% | 97.1% | 0.0% | 96.6% | 12.5 | self-graded judge, fast path on |
+| 2026-12-02 17:39 | anthropic/claude-sonnet-5-5 | anthropic/claude-sonnet-5-5 | anthropic/claude-sonnet-5-5 | all | 70 | 0 | 95.7% | 95.7% | 0.0% | 96.6% | 12.3 | self-graded judge, fast path on, numbers blocked: 0 rewritten, 0 withheld |

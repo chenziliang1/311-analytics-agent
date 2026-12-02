@@ -239,7 +239,7 @@ async def handle_chat_data(request: Request, protocol: str = Query("data")):
     else:
 
         def run(listener):
-            return run_agent_turn(one.agent, request_body, listener, user)
+            return run_agent_turn(one.agent, request_body, listener, user, one.config.unverified_numbers)
 
     async def events():
         result = None
@@ -272,7 +272,14 @@ async def handle_chat_data(request: Request, protocol: str = Query("data")):
             reasoning_text=result.reasoning,
             output_text=result.answer,
             data_parts=turn_data_parts(
-                result.status, result.warnings, result.tables, result.unverified_numbers, result.values
+                result.status,
+                result.warnings,
+                result.tables,
+                result.unverified_numbers,
+                result.values,
+                result.stated,
+                result.blocked_numbers,
+                result.withheld,
             ),
         ):
             yield chunk

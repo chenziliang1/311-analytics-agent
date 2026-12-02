@@ -32,7 +32,7 @@ from .chat import (
 from .vendor.vercel_ai_sdk import RequestBody
 
 
-def build_app(agent_factory=None, metrics=None, feedback_recorder=None, source_reader=None) -> FastAPI:
+def build_app(agent_factory=None, metrics=None, feedback_recorder=None, source_reader=None, numbers=None) -> FastAPI:
     """
     :param agent_factory: Returns the agent; the default is ``one.agent``,
         built on the first request. Not at startup: AgentCore starts about
@@ -44,6 +44,9 @@ def build_app(agent_factory=None, metrics=None, feedback_recorder=None, source_r
         returns the tool's output; the default calls the MCP server directly.
     :param source_reader: Takes (source id, user) and returns read_source's
         output; the default calls the MCP server directly.
+    :param numbers: ``warn`` or ``block``: what a turn does with an answer
+        whose numbers nothing accounts for (number_check). The default
+        follows the config (UNVERIFIED_NUMBERS).
     """
     state = {"turns": 0}
     building = threading.Lock()
@@ -68,6 +71,13 @@ def build_app(agent_factory=None, metrics=None, feedback_recorder=None, source_r
         if "metrics" not in state:  # pragma: no cover
             state["metrics"] = one.metrics("agent")
         return state["metrics"]  # pragma: no cover
+
+    def policy() -> str:
+        if numbers is not None:
+            return numbers
+        from .api import one  # pragma: no cover
+
+        return one.config.unverified_numbers  # pragma: no cover
 
     @app.get("/ping")
     async def ping():
@@ -131,14 +141,18 @@ def build_app(agent_factory=None, metrics=None, feedback_recorder=None, source_r
             # Turns with a number no query returned: most are derived ratios,
             # so the level means little; a jump after a model or prompt change
             # is the signal.
-            m.put("UnverifiedNumberTurns", 1 if result.unverified_numbers else 0)
+            m.put("UnverifiedNumberTurns", 1 if result.unverified_numbers or result.blocked_numbers else 0)
+            # Where such answers are blocked: turns whose answer was written
+            # again, and those of them that ended as the results alone.
+            m.put("NumberCheckRetries", result.number_retries)
+            m.put("WithheldAnswers", 1 if result.withheld else 0)
             # Turns whose answer was tool-call markup and ran again (issue #24).
             m.put("MarkupAnswerRetries", result.markup_retries)
 
         started = time.monotonic()
         if "text/event-stream" not in request.headers.get("accept", ""):
             # agent() too, off the event loop: it can wait on the warm-up.
-            result = await run_in_threadpool(lambda: run_agent_turn(agent(), body, user=user))
+            result = await run_in_threadpool(lambda: run_agent_turn(agent(), body, user=user, numbers=policy()))
             record(result, time.monotonic() - started)
             return JSONResponse(result.to_json())
 
@@ -146,7 +160,8 @@ def build_app(agent_factory=None, metrics=None, feedback_recorder=None, source_r
             # Progress as it happens, then the result: the web app relays the
             # progress to the browser while the turn is still running.
             try:
-                async for kind, value in relay(lambda listener: run_agent_turn(agent(), body, listener, user)):
+                held = policy()
+                async for kind, value in relay(lambda listener: run_agent_turn(agent(), body, listener, user, held)):
                     if kind == "status":
                         yield _sse({"type": "status", "data": value})
                     else:

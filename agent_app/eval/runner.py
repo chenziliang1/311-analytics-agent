@@ -12,7 +12,7 @@ import dataclasses
 import typing as T
 
 from ..knowledge import citations
-from .grounding import unsupported_numbers
+from ..number_check import turn_stated, unverified_numbers
 from .judge import Judge, Verdict, build_judge_request, parse_verdict
 from .matching import golden_rows, match_result, unpivoted
 from .model import GoldenCase
@@ -26,6 +26,14 @@ class Turn:
     tool_calls: list[tuple[str, dict]]
     #: Parsed warehouse_query outputs, in call order.
     query_outputs: list[dict]
+    #: What the app itself reported with the answer (its ``turn`` part): the
+    #: numbers in it that nothing accounts for. None when the chat is not the
+    #: app (a scripted one), and the check is then made here, by the same rule.
+    unverified: list[str] | None = None
+    #: The numbers a first answer was held back and written again for, where
+    #: the app blocks them, and whether the user got the results instead.
+    blocked: list[str] = dataclasses.field(default_factory=list)
+    withheld: bool = False
 
 
 #: Takes the conversation so far as (role, text) pairs ending with the user's
@@ -80,6 +88,13 @@ class CaseScore:
     #: Some query this turn was compiled from the semantic layer (the fast
     #: path) rather than written by the writer model.
     compiled: bool = False
+    #: The number check held a first answer back for these, and it was
+    #: written again (UNVERIFIED_NUMBERS=block).
+    blocked: list[str] = dataclasses.field(default_factory=list)
+    #: The second answer failed too: what was graded is the results alone.
+    withheld: bool = False
+    #: The answer that was graded, as a text reader sees it.
+    answer: str = ""
 
 
 def run_case(
@@ -121,10 +136,18 @@ def run_case(
         sql_ok = any(o.ok for o in outcomes)
         best_missing = min((len(o.missing) for o in outcomes), default=len(ref_rows))
 
-        tool_values = [
-            v for out in earlier_outputs + turn.query_outputs for row in out.get("rows") or [] for v in row
-        ]
-        unsupported = unsupported_numbers(turn.answer, tool_values, question)
+        # The app's own verdict on the answer it showed, which is what a
+        # user would have seen flagged; without one, the same rule here.
+        unsupported = turn.unverified
+        if unsupported is None:
+            earlier = [("warehouse_query", out) for out in earlier_outputs]
+            unsupported = unverified_numbers(
+                turn.answer,
+                [("warehouse_query", out) for out in turn.query_outputs],
+                [*case.history, question],
+                earlier_values=[v for out in earlier_outputs for row in out.get("rows") or [] for v in row],
+                earlier_stated=turn_stated(earlier),
+            )
 
         verdict = Verdict(None, None, "")
         if judge is not None:
@@ -164,6 +187,9 @@ def run_case(
             judge_reason=verdict.reason,
             missing_rows=best_missing,
             compiled=any(o.get("path") == "compiled" for o in turn.query_outputs),
+            blocked=list(turn.blocked),
+            withheld=turn.withheld,
+            answer=turn.answer,
         )
     except Exception as e:
         return CaseScore(

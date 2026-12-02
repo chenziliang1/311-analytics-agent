@@ -128,9 +128,9 @@ errorBanner = "Lens couldn't complete that. Try rephrasing the question."
 retry = "Try again"
 # Starts the grey line under an answer that repeats the query's warnings.
 notePrefix = "Note:"
-# Starts the grey line listing numbers in the answer that no query returned
-# exactly. Most are ratios or differences the agent worked out, hence "check",
-# not "wrong".
+# Starts the grey line listing numbers in the answer that nothing the queries
+# returned accounts for. Shown where such answers are only flagged
+# (UNVERIFIED_NUMBERS="warn"); where they are blocked, no answer has any.
 unverifiedPrefix = "Not in any query result as shown (check if derived):"
 # {rows} is replaced by the row count. Offered when a result has more than 20.
 downloadCsv = "Download all {rows} rows as CSV"
@@ -167,6 +167,9 @@ listSources = "Checking the definitions"
 readSource = "Reading the definition"
 visualize = "Drawing the chart"
 answering = "Writing the answer"
+# The answer had a number no query result accounts for, and is being written
+# again before it is shown (UNVERIFIED_NUMBERS="block").
+checking = "Checking the numbers against the results"
 # After 15 seconds with no answer.
 slow = "Still working. The first question after a quiet spell has to wake the warehouse, which can take up to a minute."
 stopAndRetry = "Stop and retry"

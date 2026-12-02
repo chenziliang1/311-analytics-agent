@@ -25,7 +25,9 @@ def app(monkeypatch):
     from api import index
 
     fake_one = types.SimpleNamespace(
-        config=types.SimpleNamespace(agentcore_runtime_arn=None, quota_max_requests_per_ip_per_day=40),
+        config=types.SimpleNamespace(
+            agentcore_runtime_arn=None, quota_max_requests_per_ip_per_day=40, unverified_numbers="block"
+        ),
         agent=object(),
         dynamodb_client=lambda: None,
     )
@@ -43,25 +45,38 @@ def events(text):
 def test_progress_then_answer_then_data_parts(app, monkeypatch):
     users = []
 
-    def turn(agent, body, listener, user):
-        users.append(user)
+    def turn(agent, body, listener, user, numbers):
+        users.append((user, numbers))
         listener({"phase": "warehouse_query", "detail": "widgets"})
         return ChatResult(
             "3 widgets.", "", 1, 1, status="ok", warnings=["w"], tables=[{"columns": ["a"], "rows": [[1]]}],
-            unverified_numbers=["42"], values=[3.0],
+            unverified_numbers=["42"], values=[3.0], stated=[500.0],
         )
 
     monkeypatch.setattr(app, "run_agent_turn", turn)
     got = events(TestClient(app.app).post("/api/chat", json=BODY, headers={"x-lens-user": "octocat"}).text)
-    assert users == ["octocat"]
+    # Who is asking, and the deployment's policy for unverified numbers.
+    assert users == [("octocat", "block")]
     types_ = [e["type"] for e in got]
     assert types_[0] == "data-status" and got[0]["transient"] is True
     assert types_.index("text-delta") < types_.index("data-turn") < types_.index("data-table") < types_.index("finish")
-    assert got[types_.index("data-turn")]["data"] == {"status": "ok", "warnings": ["w"], "unverified": ["42"], "values": [3.0]}
+    assert got[types_.index("data-turn")]["data"] == {
+        "status": "ok", "warnings": ["w"], "unverified": ["42"], "values": [3.0], "stated": [500.0],
+    }
+
+
+def test_a_held_back_answer_says_so_in_the_turn_part(app, monkeypatch):
+    def turn(agent, body, listener, user, numbers):
+        return ChatResult("[RESULT:r1]", "", 1, 1, number_retries=1, blocked_numbers=["9,999"], withheld=True)
+
+    monkeypatch.setattr(app, "run_agent_turn", turn)
+    got = events(TestClient(app.app).post("/api/chat", json=BODY).text)
+    part = next(e["data"] for e in got if e["type"] == "data-turn")
+    assert part["blocked"] == ["9,999"] and part["withheld"] is True and part["unverified"] == []
 
 
 def test_failed_turn_is_an_error_event(app, monkeypatch):
-    def turn(agent, body, listener, user):
+    def turn(agent, body, listener, user, numbers):
         raise RuntimeError("secret detail")
 
     monkeypatch.setattr(app, "run_agent_turn", turn)

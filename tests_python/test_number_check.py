@@ -4,12 +4,36 @@
 The live answer check, against a fictional widget shop.
 """
 
+import pytest
+
 from agent_app.chat import ChatResult
-from agent_app.number_check import unverified_numbers
+from agent_app.number_check import (
+    BLOCK,
+    WARN,
+    WITHHELD,
+    WITHHELD_NO_RESULTS,
+    correction,
+    parse_policy,
+    result_totals,
+    turn_stated,
+    unverified_numbers,
+    withheld_answer,
+)
 
 
-def query(rows, sql="SELECT plant, COUNT(*) FROM widget GROUP BY plant", warning=None):
-    return ("warehouse_query", {"status": "ok", "rows": rows, "row_count": len(rows), "sql": sql, "warning": warning})
+def query(rows, sql="SELECT plant, COUNT(*) FROM widget GROUP BY plant", warning=None, sources=None, result_id=None):
+    return ("warehouse_query", {
+        "status": "ok", "rows": rows, "row_count": len(rows), "sql": sql, "warning": warning,
+        "sources": sources or [], "result_id": result_id,
+    })
+
+
+DEFECT_SCORE = {
+    "id": "metric/defect_score",
+    "title": "Defect score",
+    "text": "Promoters minus detractors, -100 to 100. Plants under 150K widgets a year are left out.",
+    "citation": "[KB:metric/defect_score]",
+}
 
 
 def test_numbers_the_query_returned_pass():
@@ -59,10 +83,122 @@ def test_one_step_arithmetic_on_two_results_is_not_flagged():
 
 
 def test_two_steps_of_arithmetic_are_still_flagged():
-    """Over-reports past one step on purpose: the UI says "check if derived", never "wrong"."""
-    results = [query([["north", 1200], ["south", 300]])]
-    # 1200 / (1200 + 300) needs a sum and then a ratio.
-    assert unverified_numbers("North is 80% of the total.", results) == ["80%"]
+    """Past one step the number needs a query of its own: the warehouse does that arithmetic exactly."""
+    results = [query([["north", 1200], ["south", 300], ["east", 500]])]
+    # (1200 - 300) / 500 needs a difference and then a ratio.
+    assert unverified_numbers("The north-south gap is 1.8 times east's output.", results) == ["1.8"]
+
+
+def test_a_columns_total_and_a_share_of_it_are_accounted_for():
+    """Four channels and "633 in total": the sum of a column the user is looking at."""
+    results = [query([["phone", 301], ["web", 187], ["app", 96], ["walk-in", 49]])]
+    answer = "633 complaints in total; phone is 301, or 47.6% of them. Phone and web together are 488."
+    assert unverified_numbers(answer, results) == []
+    # A total that is not the column's is still a number from nowhere.
+    assert unverified_numbers("640 complaints in total.", results) == ["640"]
+
+
+def test_a_rows_total_is_accounted_for():
+    """Three buckets side by side in one row, and the answer adds them up."""
+    results = [query([["reopened", 12004, 5210, 2555]])]
+    assert unverified_numbers("19,769 reopens in all.", results) == []
+    assert result_totals(results[0][1]) == [19769.0]
+
+
+def test_running_totals_stop_at_the_top_of_a_ranking():
+    rows = [[f"plant {i}", 100 + i] for i in range(40)]
+    totals = result_totals({"rows": rows})
+    assert sum(100 + i for i in range(3)) in totals       # the top three
+    assert sum(100 + i for i in range(40)) in totals      # the whole column
+    assert sum(100 + i for i in range(25)) not in totals  # not every prefix of a long table
+
+
+def test_what_a_definition_states_is_not_new():
+    """The scale and the cut-off are in the definition the query was built from."""
+    results = [query([["north", 41.5]], sources=[DEFECT_SCORE])]
+    answer = "North scores 41.5 on a scale from -100 to 100, among plants making at least 150,000 widgets."
+    assert unverified_numbers(answer, results) == []
+    assert unverified_numbers("North scores 41.5 out of 250.", results) == ["250"]
+
+
+def test_a_threshold_is_recognized_however_it_is_written():
+    results = [query([["north", 0.31]], sql="SELECT plant, rate FROM plant_rates WHERE rate > 0.2 AND widgets >= 150000")]
+    answer = "North, at 31%, is the only plant over the 20% line among those with 150K widgets or more."
+    assert unverified_numbers(answer, results) == []
+
+
+def test_a_range_of_percentages_reads_both_ends_as_percentages():
+    results = [query([["phone", 0.674], ["web", 0.681]])]
+    assert unverified_numbers("Agreement is 67–68% on both channels.", results) == []
+    assert unverified_numbers("Agreement is 67 to 68 percent on both.", results) == []
+    assert unverified_numbers("Agreement is 77–78% on both channels.", results) == ["77", "78%"]
+
+
+def test_a_number_written_with_its_size_matches_the_value():
+    results = [query([["all", 1204000], ["defects", 38500]])]
+    assert unverified_numbers("About 1.2 million widgets, 38.5K of them defective.", results) == []
+    assert unverified_numbers("About 2.2 million widgets.", results) == ["2.2 million"]
+
+
+def test_what_an_earlier_turns_query_stated_is_evidence():
+    """A follow-up repeats the threshold the first turn's query filtered on."""
+    first = [query([["north", 612]], sql="SELECT plant, n FROM plants GROUP BY plant HAVING SUM(n) >= 500")]
+    assert turn_stated(first) == [500.0]
+    follow_up = "Of the plants with at least 500 widgets, north still leads."
+    assert unverified_numbers(follow_up, [], ["And now?"]) == ["500"]
+    assert unverified_numbers(follow_up, [], ["And now?"], earlier_stated=turn_stated(first)) == []
+
+
+def test_a_change_measured_against_where_it_started_is_one_step():
+    results = [query([["jan", 400], ["feb", 500]])]
+    assert unverified_numbers("Up 25% from 400 in January to 500 in February.", results) == []
+    assert unverified_numbers("Back to 400 would be a 20% drop.", results) == []
+    assert unverified_numbers("Up 35% from 400 to 500.", results) == ["35%"]
+
+
+def test_a_question_put_to_the_user_states_nothing():
+    """The agent asking which window is meant is not the agent claiming 90 of anything."""
+    asked = "Do you mean the last 30 days, the last 90 days, or the last 12 months?"
+    assert unverified_numbers(asked, []) == []
+    assert unverified_numbers("**Which period: the last 90 days or the last 180?** I can do either.", []) == []
+    # What is stated next to the question still is.
+    assert unverified_numbers("Total was 5,555. Did you want the last 90 days instead?", []) == ["5,555"]
+    assert unverified_numbers("The rate is 30.5 across 900 rows. Is 120 days ok?", []) == ["30.5", "900"]
+    # A statement with a question mark on it is a statement.
+    assert unverified_numbers("North made 987, right?", []) == ["987"]
+    assert unverified_numbers("North made 987 widgets: is that what you expected?", []) == ["987"]
+
+
+def test_the_agents_own_instructions_are_not_data():
+    assert unverified_numbers("I answer questions about 311 requests.", []) == ["311"]
+    assert unverified_numbers("I answer questions about 311 requests.", [], instructions="You analyse 311 data.") == []
+
+
+def test_the_policy_is_warn_unless_block_and_a_misspelling_is_an_error():
+    assert (parse_policy(None), parse_policy(""), parse_policy(" Block "), parse_policy("warn")) == (WARN, WARN, BLOCK, WARN)
+    with pytest.raises(ValueError, match="UNVERIFIED_NUMBERS"):
+        parse_policy("blok")
+
+
+def test_the_correction_names_the_numbers():
+    text = correction(["987", "41.2%"])
+    assert "987, 41.2%" in text and "not shown to the user" in text
+
+
+def test_a_withheld_answer_is_the_results_the_charts_and_the_definitions():
+    chart = "```chart\n{\"type\": \"bar\"}\n```"
+    results = [
+        query([["north", 41.5]], sources=[DEFECT_SCORE], result_id="r1"),
+        ("warehouse_query", {"status": "sql_error", "rows": [], "result_id": None}),
+        query([["south", 12.0]], sources=[DEFECT_SCORE], result_id="r2"),
+        ("visualize", {"status": "ok", "block": chart}),
+    ]
+    assert withheld_answer(results) == "\n\n".join([
+        WITHHELD, "[RESULT:r1]", "[RESULT:r2]", chart, "Computed from: Defect score [KB:metric/defect_score]",
+    ])
+    # The replacement is itself an answer nothing is flagged in.
+    assert unverified_numbers(withheld_answer(results), results) == []
+    assert withheld_answer([]) == WITHHELD_NO_RESULTS
 
 
 def test_a_bare_year_is_a_date_not_a_result():
@@ -82,3 +218,11 @@ def test_chat_result_round_trips_the_flagged_numbers():
     result = ChatResult("a", "", unverified_numbers=["987"])
     assert ChatResult.from_json(result.to_json()).unverified_numbers == ["987"]
     assert ChatResult.from_json({"answer": "a"}).unverified_numbers == []
+
+
+def test_chat_result_round_trips_what_the_check_did():
+    result = ChatResult("a", "", stated=[500.0], number_retries=1, blocked_numbers=["987"], withheld=True)
+    assert ChatResult.from_json(result.to_json()) == result
+    # A container one release behind sends none of them.
+    old = ChatResult.from_json({"answer": "a"})
+    assert (old.stated, old.number_retries, old.blocked_numbers, old.withheld) == ([], 0, [], False)

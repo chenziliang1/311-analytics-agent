@@ -259,6 +259,16 @@ class TestConfig:
         monkeypatch.setenv("FAST_PATH", "nonsense")
         assert Config.new_from_env_var().fast_path is False
 
+    def test_unverified_numbers_warn_unless_set_and_a_misspelling_is_refused(self, monkeypatch):
+        assert Config().unverified_numbers == "warn"
+        monkeypatch.delenv("UNVERIFIED_NUMBERS", raising=False)
+        assert Config.new_from_env_var().unverified_numbers == "warn"
+        monkeypatch.setenv("UNVERIFIED_NUMBERS", "Block")
+        assert Config.new_from_env_var().unverified_numbers == "block"
+        monkeypatch.setenv("UNVERIFIED_NUMBERS", "blok")
+        with pytest.raises(ValueError, match="UNVERIFIED_NUMBERS"):
+            Config.new_from_env_var()
+
     def test_tenant_role_table_must_be_a_table_name(self, monkeypatch):
         assert Config(tenant_role_table="CITYPULSE_AUDIT.USER_ROLE_ACCESS").tenant_role_table
         with pytest.raises(ValueError, match="TENANT_ROLE_TABLE"):

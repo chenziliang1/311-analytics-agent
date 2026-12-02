@@ -77,7 +77,20 @@ def earlier_turn_values(request_body: RequestBody) -> list[float]:
     an unknown type parse with their fields kept (vendor.vercel_ai_sdk), which
     is what makes this readable without a model for it.
     """
-    values: list[float] = []
+    return _earlier_turn_numbers(request_body, "values")
+
+
+def earlier_turn_stated(request_body: RequestBody) -> list[float]:
+    """
+    The numbers earlier turns' tools stated in words (the SQL, a warning, a
+    definition), from the same ``data-turn`` parts: a follow-up may repeat
+    the threshold the first query filtered on.
+    """
+    return _earlier_turn_numbers(request_body, "stated")
+
+
+def _earlier_turn_numbers(request_body: RequestBody, field: str) -> list[float]:
+    numbers: list[float] = []
     for message in request_body.messages[:-1]:
         for part in message.parts:
             if getattr(part, "type", None) != "data-turn":
@@ -85,10 +98,10 @@ def earlier_turn_values(request_body: RequestBody) -> list[float]:
             data = getattr(part, "data", None)
             if not isinstance(data, dict):
                 continue
-            for value in data.get("values") or []:
+            for value in data.get(field) or []:
                 if isinstance(value, (int, float)) and not isinstance(value, bool):
-                    values.append(float(value))
-    return values
+                    numbers.append(float(value))
+    return numbers
 
 
 # ------------------------------------------------------------------------------
@@ -173,17 +186,30 @@ def turn_data_parts(
     tables: T.Sequence[dict],
     unverified: T.Sequence[str] = (),
     values: T.Sequence[float] = (),
+    stated: T.Sequence[float] = (),
+    blocked: T.Sequence[str] = (),
+    withheld: bool = False,
 ) -> list[tuple[str, dict]]:
     """
     The data parts a finished turn carries: always one ``turn`` (status,
-    warnings, the numbers no query returned, and the numbers the queries did
-    return, for the next turn's check), plus one ``table`` per result offered
-    as a CSV.
+    warnings, the numbers nothing accounts for, and what the queries did
+    return and state, for the next turn's check), plus one ``table`` per
+    result with rows.
+
+    ``blocked`` and ``withheld`` are there only on a turn the number check
+    held back: the numbers the first answer was rewritten for, and whether
+    the user got the results instead of a second answer.
     """
-    parts = [(
-        "turn",
-        {"status": status, "warnings": list(warnings), "unverified": list(unverified), "values": list(values)},
-    )]
+    turn = {
+        "status": status,
+        "warnings": list(warnings),
+        "unverified": list(unverified),
+        "values": list(values),
+        "stated": list(stated),
+    }
+    if blocked:
+        turn.update(blocked=list(blocked), withheld=bool(withheld))
+    parts = [("turn", turn)]
     parts.extend(("table", table) for table in tables)
     return parts
 
