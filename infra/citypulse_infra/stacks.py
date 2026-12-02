@@ -12,6 +12,8 @@ the knowledge base stack (the knowledge base is deferred). The models are
 reached over the Anthropic API, so no role has bedrock:InvokeModel.
 """
 
+import re
+
 from aws_cdk import CfnOutput, Duration, RemovalPolicy, SecretValue, Stack
 from aws_cdk import aws_cloudwatch as cw
 from aws_cdk import aws_cloudwatch_actions as cw_actions
@@ -19,6 +21,7 @@ from aws_cdk import aws_dynamodb as dynamodb
 from aws_cdk import aws_iam as iam
 from aws_cdk import aws_secretsmanager as secretsmanager
 from aws_cdk import aws_sns as sns
+from aws_cdk import aws_sns_subscriptions as sns_subscriptions
 from constructs import Construct
 
 from .runtime import METRICS_NAMESPACE, AgentCoreRuntime, agent_image
@@ -163,11 +166,24 @@ QUERY_STATUSES = ["ok", "empty", "needs_clarification", "blocked", "timeout", "s
 
 
 class ObservabilityStack(Stack):
-    """The dashboard and alarms, on the app's own metrics."""
+    """
+    The dashboard and alarms, on the app's own metrics.
 
-    def __init__(self, scope: Construct, id: str, **kwargs):
+    ``alarm_email`` is where an alarm is mailed, or "off", and has no default:
+    every alarm here only tells the topic, and a topic nobody is subscribed to
+    tells nobody. Whoever adds a deployment has to say who reads them, or say
+    that nobody does. AWS mails the address a link first and sends nothing
+    until it is followed.
+    """
+
+    def __init__(self, scope: Construct, id: str, *, alarm_email: str, **kwargs):
+        if alarm_email != "off" and not re.fullmatch(r"[^@\s,;]+@[^@\s,;]+\.[^@\s,;]+", alarm_email):
+            # Without the value: the deploy's log is public and the address is not.
+            raise ValueError("alarm_email is neither an email address nor 'off'")
         super().__init__(scope, id, **kwargs)
         self.topic = sns.Topic(self, "Alarms", topic_name="citypulse-alarms")
+        if alarm_email != "off":
+            self.topic.add_subscription(sns_subscriptions.EmailSubscription(alarm_email))
 
         by_status = {s: _metric("WarehouseQueries", "mcp", Status=s) for s in QUERY_STATUSES}
         total = cw.MathExpression(
@@ -289,6 +305,21 @@ class ObservabilityStack(Stack):
                 metric=canary_failures, threshold=1, evaluation_periods=1,
                 comparison_operator=cw.ComparisonOperator.GREATER_THAN_OR_EQUAL_TO_THRESHOLD,
                 treat_missing_data=cw.TreatMissingData.NOT_BREACHING,
+            ),
+            cw.Alarm(
+                self, "CanaryMissing",
+                # CanaryFailed counts wrong answers, and a canary that did not
+                # run has none. The one alarm here that takes no data as the
+                # bad news: the other metrics are only sent when something
+                # happens, this one every day. Six 6-hour periods and not one
+                # day: GitHub starts the schedule 5 to 13 hours late (November
+                # 2026: 30 runs, up to 29 hours and four empty periods apart),
+                # and a day's window would trip on a run that was only late.
+                alarm_description="No canary question in the last 36 hours: the daily workflow did not run, or stopped before it reported",
+                metric=_metric("CanaryQuestions", "canary", period=Duration.hours(6)),
+                threshold=1, evaluation_periods=6, datapoints_to_alarm=6,
+                comparison_operator=cw.ComparisonOperator.LESS_THAN_THRESHOLD,
+                treat_missing_data=cw.TreatMissingData.BREACHING,
             ),
             cw.Alarm(
                 self, "AuditWriteFailed",

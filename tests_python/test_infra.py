@@ -10,6 +10,7 @@ scoped to one resource.
 """
 
 import json
+import re
 import sys
 from pathlib import Path
 
@@ -38,7 +39,7 @@ def templates():
     secrets = SecretsStack(app, "S", env=env)
     mcp = McpRuntimeStack(app, "M", secrets=secrets, tenant_scope="off", env=env)
     agent = AgentRuntimeStack(app, "A", secrets=secrets, mcp=mcp, env=env)
-    obs = ObservabilityStack(app, "O", env=env)
+    obs = ObservabilityStack(app, "O", alarm_email="oncall@example.com", env=env)
     return {k: Template.from_stack(s) for k, s in dict(S=secrets, M=mcp, A=agent, O=obs).items()}
 
 
@@ -184,9 +185,9 @@ def test_vercelignore_is_an_allow_list_without_secrets_or_the_seed():
     assert not allowed & {".env", "dataset", "infra", "tmp"}
 
 
-def test_dashboard_and_six_alarms(templates):
+def test_dashboard_and_seven_alarms(templates):
     templates["O"].resource_count_is("AWS::CloudWatch::Dashboard", 1)
-    templates["O"].resource_count_is("AWS::CloudWatch::Alarm", 6)
+    templates["O"].resource_count_is("AWS::CloudWatch::Alarm", 7)
     body = json.dumps(templates["O"].to_json())
     for widget in ("1. Warehouse queries", "2. Tool error rate", "3. Latency", "4. Tokens", "5. Cold starts", "6. Questions per day", "7. Canary"):
         assert widget in body
@@ -194,11 +195,53 @@ def test_dashboard_and_six_alarms(templates):
     templates["O"].has_resource_properties("AWS::CloudWatch::Alarm", Match.object_like({
         "MetricName": "CanaryFailures", "Threshold": 1, "ComparisonOperator": "GreaterThanOrEqualToThreshold",
     }))
+    # And the one about the canary not having asked at all: no data for 36
+    # hours is the alarm, where every other alarm reads no data as quiet.
+    templates["O"].has_resource_properties("AWS::CloudWatch::Alarm", Match.object_like({
+        "MetricName": "CanaryQuestions", "Threshold": 1, "ComparisonOperator": "LessThanThreshold",
+        "Period": 6 * 3600, "EvaluationPeriods": 6, "DatapointsToAlarm": 6, "TreatMissingData": "breaching",
+        "Dimensions": [{"Name": "Component", "Value": "canary"}],
+    }))
+    alarms = templates["O"].find_resources("AWS::CloudWatch::Alarm").values()
+    assert sorted(a["Properties"]["TreatMissingData"] for a in alarms) == ["breaching"] + ["notBreaching"] * 6
+    # Each of them tells the topic.
+    assert all(len(a["Properties"]["AlarmActions"]) == 1 for a in alarms)
     # One audit row that could not be written is one too many to stay quiet about.
     templates["O"].has_resource_properties("AWS::CloudWatch::Alarm", Match.object_like({
         "MetricName": "AuditWriteFailures", "Threshold": 1, "ComparisonOperator": "GreaterThanOrEqualToThreshold",
         "Dimensions": [{"Name": "Component", "Value": "mcp"}],
     }))
+
+
+def test_alarms_are_mailed_to_a_stated_address_or_stated_as_off(templates):
+    """
+    Every alarm's only action is the topic, so with no subscription they are
+    all silent. The stack cannot be built without an address or "off", and
+    the address comes from the deploy's environment, not from this repository.
+    """
+    templates["O"].has_resource_properties("AWS::SNS::Subscription", {
+        "Protocol": "email", "Endpoint": "oncall@example.com", "TopicArn": Match.any_value(),
+    })
+    templates["O"].resource_count_is("AWS::SNS::Subscription", 1)
+
+    app = cdk.App()
+    env = cdk.Environment(account="111122223333", region="us-east-1")
+    with pytest.raises(TypeError, match="alarm_email"):
+        ObservabilityStack(app, "O1", env=env)
+    for n, wrong in enumerate(["", "OFF", "nobody", "a b@example.com", "two@example.com, more@example.com"]):
+        with pytest.raises(ValueError, match="neither an email address nor 'off'") as e:
+            ObservabilityStack(app, f"W{n}", alarm_email=wrong, env=env)
+        # The message goes to a public log.
+        assert not wrong or wrong not in str(e.value)
+    quiet = Template.from_stack(ObservabilityStack(app, "O2", alarm_email="off", env=env))
+    quiet.resource_count_is("AWS::SNS::Subscription", 0)
+    quiet.resource_count_is("AWS::CloudWatch::Alarm", 7)
+
+    root = Path(__file__).resolve().parents[1]
+    entry = (root / "infra" / "app.py").read_text()
+    assert 'alarm_email=os.environ.get("ALARM_EMAIL", "").strip()' in entry
+    assert re.search(r"[\w.+-]+@[\w-]+\.[a-z]{2,}", entry) is None
+    assert "ALARM_EMAIL: ${{ secrets.ALARM_EMAIL }}" in (root / ".github" / "workflows" / "ci.yml").read_text()
 
 
 def test_github_deploy_role_is_main_branch_only_and_can_only_hop_to_cdk_roles():

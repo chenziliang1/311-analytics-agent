@@ -135,7 +135,9 @@ run = "pnpm exec next build"
 
 # === infra: the AgentCore deployment (infra/, a CDK app) ===
 # Each one talks to the AWS account of the current credentials. synth and
-# diff only read; deploy and destroy change the account.
+# diff only read; deploy and destroy change the account. Each needs
+# ALARM_EMAIL in the environment: the address the alarms are mailed to, or
+# "off".
 
 [tasks.infra-synth]
 description = "☁️ Synthesize the CDK stacks (no AWS changes)"
