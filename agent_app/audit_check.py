@@ -11,8 +11,14 @@ writes for it; the writer role cannot write, and every audit row since the
 change is missing. This tries each privilege on the connections the agent
 itself uses and says which of those it is.
 
-Each INSERT it tries is rolled back, so it leaves no row. Run by hand
-(``agent-app check-audit-role``), never at startup.
+Two more, about who else reaches the log. The query role may still read it:
+every question every user asked, behind nothing but the guard. And the loader,
+which created the tables, may still own them, and an owner rewrites rows
+whatever it was granted. The second is tried on the operator's own connection,
+where a machine has the loader's key.
+
+Everything it tries is rolled back, so it leaves no row and changes none. Run
+by hand (``agent-app check-audit-role``), never at startup.
 """
 
 import dataclasses
@@ -32,6 +38,19 @@ MARKER = "check-audit-role"
 
 SESSION = "SELECT CURRENT_ROLE() AS role, CURRENT_SECONDARY_ROLES() AS secondary"
 NEWEST = "SELECT MAX(asked_at) AS at FROM CITYPULSE_AUDIT.QUERY_LOG WHERE tool_name = 'warehouse_query'"
+
+#: What an owner can do and a reader cannot, per table. WHERE FALSE: the
+#: privilege is checked before any row is looked at, and no row matches.
+REWRITES = {
+    "QUERY_LOG": {
+        "UPDATE": "UPDATE CITYPULSE_AUDIT.QUERY_LOG SET status = status WHERE FALSE",
+        "DELETE": "DELETE FROM CITYPULSE_AUDIT.QUERY_LOG WHERE FALSE",
+    },
+    "FEEDBACK": {
+        "UPDATE": "UPDATE CITYPULSE_AUDIT.FEEDBACK SET rating = rating WHERE FALSE",
+        "DELETE": "DELETE FROM CITYPULSE_AUDIT.FEEDBACK WHERE FALSE",
+    },
+}
 
 
 def _probe_rows() -> dict[str, tuple[str, dict]]:
@@ -125,12 +144,39 @@ def _check_session(engine, what: str, lines: list[Line]) -> str | None:
     return role
 
 
-def check_audit_role(query_engine, audit_engine, data_table: str) -> AuditRoleReport:
+def _check_operator(engine, lines: list[Line]) -> None:
+    """The loader: it reads the audit tables, and should be able to change no row of them."""
+    role = _check_session(engine, "The operator connection", lines)
+    if role is None:
+        return
+    for table, statements in REWRITES.items():
+        for verb, statement in statements.items():
+            error = _attempt(engine, statement)
+            if error is None:
+                lines.append(Line(FAIL, f"{role} can {verb} rows of {table}: it still owns the table. "
+                                        "Run infra/snowflake/audit_owner.sql in Snowsight"))
+            elif is_refusal(error):
+                lines.append(Line(PASS, f"{role} is refused {'an' if verb == 'UPDATE' else 'a'} {verb} on {table}"))
+            else:
+                lines.append(Line(FAIL, f"{role}: the {verb} on {table} failed, and not for privileges: {error}"))
+    try:
+        with engine.connect() as conn:
+            newest = conn.execute(sa.text(NEWEST)).scalar()
+        lines.append(Line(NOTE, f"Newest QUERY_LOG row: {newest} UTC. Ask the agent one question and "
+                                "run this again: the time should move."))
+    except Exception as e:
+        lines.append(Line(FAIL, f"{role} cannot read QUERY_LOG, and nobody else does: {_message(e)}. "
+                                "`load.py --step secure` grants it"))
+
+
+def check_audit_role(query_engine, audit_engine, data_table: str, operator_engine=None) -> AuditRoleReport:
     """
     :param query_engine: What users' queries run through.
     :param audit_engine: What the audit rows are written through, or None when
         no audit role is configured and the query engine writes them.
     :param data_table: A table the query role reads and the writer must not.
+    :param operator_engine: The loader's connection, or None on a machine
+        without its key: what the loader may do is then not checked.
     """
     lines: list[Line] = []
     split = audit_engine is not None
@@ -152,6 +198,15 @@ def check_audit_role(query_engine, audit_engine, data_table: str) -> AuditRoleRe
         else:
             lines.append(Line(FAIL, f"{role} is refused an INSERT into {table} and SNOWFLAKE_AUDIT_ROLE "
                                     "is not set: nothing is writing it"))
+    # Whoever writes them: the role a user's SQL runs as reads neither.
+    for table in REWRITES:
+        error = _attempt(query_engine, f"SELECT 1 FROM CITYPULSE_AUDIT.{table} LIMIT 1")
+        if error is None:
+            lines.append(Line(FAIL, f"{role} can read {table}: `load.py --step secure` takes that SELECT away"))
+        elif is_refusal(error):
+            lines.append(Line(PASS, f"{role} is refused a SELECT on {table}"))
+        else:
+            lines.append(Line(FAIL, f"{role}: the SELECT on {table} failed, and not for privileges: {error}"))
 
     if split:
         writer = _check_session(audit_engine, "The audit connection", lines)
@@ -172,18 +227,16 @@ def check_audit_role(query_engine, audit_engine, data_table: str) -> AuditRoleRe
                 lines.append(Line(FAIL, f"{writer}: the SELECT on {data_table} failed, and not for "
                                         f"privileges: {error}"))
 
-    try:
-        with query_engine.connect() as conn:
-            newest = conn.execute(sa.text(NEWEST)).scalar()
-        lines.append(Line(NOTE, f"Newest QUERY_LOG row: {newest} UTC. Ask the agent one question and "
-                                "run this again: the time should move."))
-    except Exception as e:
-        lines.append(Line(NOTE, f"The newest QUERY_LOG row could not be read: {_message(e)}"))
+    if operator_engine is None:
+        lines.append(Line(NOTE, "The loader's key is not on this machine: what the loader may do to the "
+                                "audit tables was not tried, and the newest QUERY_LOG row not read"))
+    else:
+        _check_operator(operator_engine, lines)
     return AuditRoleReport(lines)
 
 
 def render(report: AuditRoleReport) -> str:
     out = [f"{line.level}  {line.text}" for line in report.lines]
     failed = sum(line.level == FAIL for line in report.lines)
-    out.append("The audit writes are as configured." if report.ok else f"{failed} to fix.")
+    out.append("The audit tables are as configured." if report.ok else f"{failed} to fix.")
     return "\n".join(out)

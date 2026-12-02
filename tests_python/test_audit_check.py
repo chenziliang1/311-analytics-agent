@@ -24,6 +24,12 @@ NO_SUCH = (
     "002003 (02000): SQL compilation error:\n"
     "Schema 'SHOP.DATA' does not exist or not authorized. Your primary role SHOP_AUDIT_WRITER must have USAGE."
 )
+# A role with no privilege on a table at all is told it may not exist.
+NO_READ = "002003 (42S02): SQL compilation error:\nObject 'SHOP.CITYPULSE_AUDIT.{}' does not exist or not authorized."
+NO_REWRITE = (
+    "003001 (42501): SQL access control error:\n"
+    "Insufficient privileges to operate on table '{}'. Your primary role SHOP_LOADER must have {} granted."
+)
 
 
 class Engine:
@@ -60,11 +66,30 @@ class Engine:
         return types.SimpleNamespace(scalar=lambda: "2026-01-02 03:04:05")
 
 
+def no_reads():
+    """The probe's SELECT, and not the newest-row read, which has no LIMIT."""
+    return {f"FROM CITYPULSE_AUDIT.{table} LIMIT": NO_READ.format(table) for table in ("QUERY_LOG", "FEEDBACK")}
+
+
+def reading_nothing(role="SHOP_RO", **errors):
+    """The query role as `load.py --step secure` leaves it: it still writes, until the revoke."""
+    return Engine(role, errors={**no_reads(), **errors})
+
+
 def refusing_writes(role="SHOP_RO"):
-    return Engine(role, errors={
+    return reading_nothing(role, **{
         "INSERT INTO CITYPULSE_AUDIT.QUERY_LOG": REFUSED.format("QUERY_LOG"),
         "INSERT INTO CITYPULSE_AUDIT.FEEDBACK": REFUSED.format("FEEDBACK"),
     })
+
+
+def loader(owner=False):
+    """The operator's connection: an owner rewrites rows whatever it was granted, a reader is refused."""
+    refused = {
+        f"{verb} CITYPULSE_AUDIT.{table}": NO_REWRITE.format(table, verb.split()[0])
+        for verb in ("UPDATE", "DELETE FROM") for table in ("QUERY_LOG", "FEEDBACK")
+    }
+    return Engine("SHOP_LOADER", errors={} if owner else refused)
 
 
 def writer(**kwargs):
@@ -76,15 +101,16 @@ def levels(report):
 
 
 def test_without_an_audit_role_the_query_role_writes_and_that_is_a_note():
-    query = Engine("SHOP_RO")
+    query = reading_nothing()
     report = check_audit_role(query, None, "data.widget")
     assert report.ok
-    assert levels(report) == [PASS, NOTE, NOTE, NOTE]
+    assert levels(report) == [PASS, NOTE, NOTE, PASS, PASS, NOTE]
     assert "SHOP_RO writes QUERY_LOG itself" in render(report)
+    assert "The loader's key is not on this machine" in render(report)
 
 
 def test_before_the_revoke_the_query_role_can_still_write_and_that_fails():
-    report = check_audit_role(Engine("SHOP_RO"), writer(), "data.widget")
+    report = check_audit_role(reading_nothing(), writer(), "data.widget")
     assert not report.ok
     text = render(report)
     assert "SHOP_RO can still INSERT into QUERY_LOG" in text and "SHOP_RO can still INSERT into FEEDBACK" in text
@@ -94,12 +120,85 @@ def test_before_the_revoke_the_query_role_can_still_write_and_that_fails():
 def test_after_the_revoke_everything_passes():
     report = check_audit_role(refusing_writes(), writer(), "data.widget")
     assert report.ok, render(report)
-    assert levels(report) == [PASS, PASS, PASS, PASS, PASS, PASS, PASS, NOTE]
+    assert levels(report) == [PASS] * 9 + [NOTE]
     text = render(report)
     assert "SHOP_RO is refused an INSERT into FEEDBACK" in text
+    assert "SHOP_RO is refused a SELECT on QUERY_LOG" in text and "SHOP_RO is refused a SELECT on FEEDBACK" in text
     assert "SHOP_AUDIT_WRITER can INSERT into QUERY_LOG" in text
     assert "SHOP_AUDIT_WRITER is refused a SELECT on data.widget" in text
-    assert "Newest QUERY_LOG row: 2026-01-02 03:04:05" in text
+    # No loader key here, so nobody read the log: said, not skipped in silence.
+    assert "what the loader may do to the audit tables was not tried" in text and "Newest" not in text
+
+
+@pytest.mark.parametrize("audit", [None, "writer"])
+def test_a_query_role_that_can_read_the_log_fails_whoever_writes_it(audit):
+    """Every question every user asked, one SELECT away from the model's SQL: the guard was all that stopped it."""
+    query = Engine("SHOP_RO", errors={"INSERT INTO CITYPULSE_AUDIT": REFUSED.format("T")}) if audit else Engine("SHOP_RO")
+    report = check_audit_role(query, writer() if audit else None, "data.widget")
+    assert not report.ok
+    text = render(report)
+    assert "SHOP_RO can read QUERY_LOG" in text and "SHOP_RO can read FEEDBACK" in text
+    assert "load.py --step secure" in text and text.endswith("2 to fix.")
+
+
+def test_a_read_that_broke_for_another_reason_is_not_a_refusal():
+    query = refusing_writes()
+    query.errors["FROM CITYPULSE_AUDIT.FEEDBACK LIMIT"] = "Statement reached its timeout and was canceled."
+    report = check_audit_role(query, writer(), "data.widget")
+    assert not report.ok
+    assert "the SELECT on FEEDBACK failed, and not for privileges: Statement reached its timeout" in render(report)
+
+
+class TestTheLoader:
+    """It created the audit tables, so it owns them, until audit_owner.sql. An owner needs no grant to rewrite a row."""
+
+    def test_a_loader_that_only_reads_passes(self):
+        operator = loader()
+        report = check_audit_role(refusing_writes(), writer(), "data.widget", operator_engine=operator)
+        assert report.ok, render(report)
+        assert levels(report) == [PASS] * 14 + [NOTE]
+        text = render(report)
+        assert "The operator connection runs as SHOP_LOADER, with no secondary roles" in text
+        assert "SHOP_LOADER is refused an UPDATE on QUERY_LOG" in text
+        assert "SHOP_LOADER is refused a DELETE on FEEDBACK" in text
+        # The one read of the log, and it is the loader's.
+        assert "Newest QUERY_LOG row: 2026-01-02 03:04:05" in text
+        assert text.endswith("The audit tables are as configured.")
+
+    def test_a_loader_that_still_owns_them_fails_and_names_the_file(self):
+        report = check_audit_role(refusing_writes(), writer(), "data.widget", operator_engine=loader(owner=True))
+        assert not report.ok
+        text = render(report)
+        assert "SHOP_LOADER can UPDATE rows of QUERY_LOG: it still owns the table" in text
+        assert "SHOP_LOADER can DELETE rows of FEEDBACK" in text
+        assert "infra/snowflake/audit_owner.sql" in text and text.endswith("4 to fix.")
+
+    def test_what_it_tries_can_touch_no_row_and_is_rolled_back(self):
+        operator = loader(owner=True)
+        check_audit_role(refusing_writes(), writer(), "data.widget", operator_engine=operator)
+        rewrites = [text for text, _ in operator.statements if text.startswith(("UPDATE", "DELETE"))]
+        assert len(rewrites) == 4 and all(text.endswith("WHERE FALSE") for text in rewrites)
+        assert operator.rollbacks == 4
+
+    def test_a_loader_that_cannot_read_the_log_fails(self):
+        operator = loader()
+        operator.errors["MAX(asked_at)"] = NO_READ.format("QUERY_LOG")
+        report = check_audit_role(refusing_writes(), writer(), "data.widget", operator_engine=operator)
+        assert not report.ok
+        assert "SHOP_LOADER cannot read QUERY_LOG, and nobody else does" in render(report)
+
+    def test_a_rewrite_that_broke_for_another_reason_is_not_a_refusal(self):
+        operator = loader()
+        operator.errors["UPDATE CITYPULSE_AUDIT.FEEDBACK"] = "Statement reached its timeout and was canceled."
+        report = check_audit_role(refusing_writes(), writer(), "data.widget", operator_engine=operator)
+        assert not report.ok
+        assert "the UPDATE on FEEDBACK failed, and not for privileges" in render(report)
+
+    def test_secondary_roles_on_it_fail(self):
+        operator = loader()
+        operator.secondary = "SHOP_SYSADMIN"
+        report = check_audit_role(refusing_writes(), writer(), "data.widget", operator_engine=operator)
+        assert not report.ok and "The operator connection runs as SHOP_LOADER with secondary roles on" in render(report)
 
 
 @pytest.mark.parametrize("which", ["query", "audit"])
@@ -132,7 +231,7 @@ def test_a_writer_that_can_read_the_data_fails():
 def test_an_insert_that_broke_for_another_reason_is_not_a_refusal():
     # A timeout must not read as "the role is refused": that would pass the
     # check on a role that still holds the privilege.
-    query = Engine("SHOP_RO", errors={"INSERT INTO CITYPULSE_AUDIT": "Statement reached its timeout and was canceled."})
+    query = reading_nothing(**{"INSERT INTO CITYPULSE_AUDIT": "Statement reached its timeout and was canceled."})
     report = check_audit_role(query, writer(), "data.widget")
     assert not report.ok
     assert "failed, and not for privileges: Statement reached its timeout" in render(report)
@@ -156,8 +255,8 @@ def test_a_connection_that_cannot_be_asked_stops_there():
 def test_every_probe_is_rolled_back_and_marked():
     query, audit = refusing_writes(), writer()
     check_audit_role(query, audit, "data.widget")
-    # Two inserts on the query connection; two and the read on the audit one.
-    assert (query.rollbacks, audit.rollbacks) == (2, 3)
+    # Two inserts and two reads on the query connection; two inserts and the read on the audit one.
+    assert (query.rollbacks, audit.rollbacks) == (4, 3)
     inserts = [params for text, params in audit.statements if "INSERT" in text]
     assert [p["user_id"] for p in inserts] == [MARKER, MARKER]
 
@@ -185,7 +284,7 @@ class TestCommand:
     """The exit code is what a person or a task reads."""
 
     @staticmethod
-    def configure(monkeypatch, query, audit=None, warehouse="snowflake"):
+    def configure(monkeypatch, query, audit=None, warehouse="snowflake", operator=None):
         config = types.SimpleNamespace(
             warehouse=warehouse, snowflake_schema="DATA",
             snowflake_audit_role="SHOP_AUDIT_WRITER" if audit else None,
@@ -193,19 +292,36 @@ class TestCommand:
         monkeypatch.setattr("agent_app.one.api.one.config", config, raising=False)
         monkeypatch.setattr("agent_app.one.api.one.engine", query, raising=False)
         monkeypatch.setattr("agent_app.one.api.one.audit_engine", audit, raising=False)
+        # Set here, or a machine that has the loader's key would connect with it.
+        monkeypatch.setattr("agent_app.one.api.one.operator_engine", operator, raising=False)
 
     def test_split_and_revoked_exits_zero(self, monkeypatch, capsys):
         self.configure(monkeypatch, refusing_writes(), writer(errors={"service_requests": NO_SUCH}))
         with pytest.raises(SystemExit) as exc:
             cli.Cli().check_audit_role()
         assert exc.value.code == 0
-        assert "The audit writes are as configured." in capsys.readouterr().out
+        assert "The audit tables are as configured." in capsys.readouterr().out
 
     def test_not_yet_revoked_exits_one(self, monkeypatch):
-        self.configure(monkeypatch, Engine("SHOP_RO"), writer(errors={"service_requests": NO_SUCH}))
+        self.configure(monkeypatch, reading_nothing(), writer(errors={"service_requests": NO_SUCH}))
         with pytest.raises(SystemExit) as exc:
             cli.Cli().check_audit_role()
         assert exc.value.code == 1
+
+    def test_a_loader_that_still_owns_the_tables_exits_one(self, monkeypatch, capsys):
+        audit = writer(errors={"service_requests": NO_SUCH})
+        self.configure(monkeypatch, refusing_writes(), audit, operator=loader(owner=True))
+        with pytest.raises(SystemExit) as exc:
+            cli.Cli().check_audit_role()
+        assert exc.value.code == 1 and "audit_owner.sql" in capsys.readouterr().out
+
+    def test_feedback_without_the_loaders_key_says_so_and_reads_nothing(self, monkeypatch):
+        """The query role holds no SELECT on the votes: reading as it would be a privilege error with no hint."""
+        query = refusing_writes()
+        self.configure(monkeypatch, query)
+        with pytest.raises(SystemExit, match="read as the loader") as exc:
+            cli.Cli().feedback()
+        assert "SNOWFLAKE_LOADER_KEY_PATH" in str(exc.value) and query.statements == []
 
     def test_postgres_has_no_audit_tables_to_check(self, monkeypatch, capsys):
         query = Engine("SHOP_RO")

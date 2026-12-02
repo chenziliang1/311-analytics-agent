@@ -2,6 +2,7 @@
 
 """Database mixin for the One class."""
 
+import os
 import typing as T
 from functools import cached_property
 from pathlib import Path
@@ -19,6 +20,25 @@ if T.TYPE_CHECKING:  # pragma: no cover
 
 #: The Snowflake schema QUERY_LOG and FEEDBACK live in.
 AUDIT_SCHEMA = "CITYPULSE_AUDIT"
+#: Where an operator's machine keeps the loader's key (infra/snowflake/bootstrap.py).
+LOADER_KEY_PATH = "~/.snowflake/citypulse/loader_rsa_key.p8"
+
+
+def loader_login() -> tuple[str, str, Path]:
+    """
+    The loader's (user, role, key file): what an operator's own commands
+    connect as (``agent-app switch``, ``feedback``, ``check-audit-role``).
+
+    From the environment and not the Config on purpose. The Config is what a
+    deployed runtime is given and what ``push-secrets`` uploads, and no
+    runtime should hold a key that writes the switches and reads the audit
+    tables.
+    """
+    return (
+        os.environ.get("SNOWFLAKE_LOADER_USER", "CITYPULSE_LOADER_SVC"),
+        os.environ.get("SNOWFLAKE_LOADER_ROLE", "CITYPULSE_LOADER"),
+        Path(os.environ.get("SNOWFLAKE_LOADER_KEY_PATH", LOADER_KEY_PATH)).expanduser(),
+    )
 
 
 def secondary_roles_off(dbapi_connection, connection_record=None) -> None:
@@ -239,6 +259,43 @@ class DbMixin:
         if self.config.warehouse == "snowflake" and self.config.snowflake_audit_role:
             return self._new_snowflake_engine(audit=True)
         return self.engine
+
+    @cached_property
+    def operator_engine(self: "One") -> sa.Engine | None:
+        """
+        The loader's connection, in the audit schema: the one that reads
+        QUERY_LOG and FEEDBACK. No role a user's query runs as holds a SELECT
+        on either, so nothing the model writes can reach them, and the
+        operator's commands that read them come here.
+
+        None where the warehouse is not Snowflake or the loader's key is not
+        on this machine, which is every deployed runtime and CI.
+        """
+        if self.config.warehouse != "snowflake":
+            return None
+        user, role, key_path = loader_login()
+        if not key_path.exists():
+            return None
+        c = self.config
+        url = sa.URL.create(
+            drivername="snowflake",
+            username=user,
+            host=c.snowflake_account,
+            database=f"{c.snowflake_database}/{AUDIT_SCHEMA}",
+            query={"warehouse": c.snowflake_warehouse, "role": role},
+        )
+        engine = sa.create_engine(
+            url,
+            connect_args={
+                "private_key_file": str(key_path),
+                "session_parameters": {
+                    "STATEMENT_TIMEOUT_IN_SECONDS": 45,
+                    "QUERY_TAG": "citypulse-311-lens-operator",
+                },
+            },
+        )
+        sa.event.listen(engine, "connect", secondary_roles_off)
+        return engine
 
     @cached_property
     def database_schema_str(self: "One") -> str:
