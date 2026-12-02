@@ -209,6 +209,8 @@ def test_the_policy_is_warn_unless_block_and_a_misspelling_is_an_error():
 def test_the_correction_names_the_numbers():
     text = correction(["987", "41.2%"])
     assert "987, 41.2%" in text and "not shown to the user" in text
+    # Seen live: told that 2,800 was in no result, the agent wrote "more than 2,843" for exactly 2,843.
+    assert "written as it was returned" in text
 
 
 def test_a_withheld_answer_is_the_results_the_charts_and_the_definitions():
