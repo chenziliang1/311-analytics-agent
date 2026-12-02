@@ -86,6 +86,14 @@ jobs:
         run: |
           set -o pipefail
           .venv/bin/agent-app canary --target "$TARGET" --publish 2>&1 | tee canary.log
+      # The answers, word for word: a PASS says no figure was wrong or leaked,
+      # not how the agent put it, and the log keeps the answer of a failure only.
+      - uses: actions/upload-artifact@v7
+        if: always() && steps.secrets.outputs.run == 'true'
+        with:
+          name: canary-report
+          path: tmp/canary/*.json
+          if-no-files-found: ignore
       - name: Summary
         if: always() && steps.secrets.outputs.run == 'true'
         run: |

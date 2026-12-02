@@ -390,3 +390,18 @@ def test_the_tenant_scope_workflow_maps_the_logins_the_check_asks_as():
     assert scope_check.HOW_TO.endswith(
         f'TENANT_SCOPE=on TENANT_ROLE_MAP="{env["TENANT_ROLE_MAP"]}" TENANT_INTERNAL_USERS="{env["TENANT_INTERNAL_USERS"]}"'
     )
+
+
+def test_the_canary_job_keeps_the_answers_it_was_given():
+    """A PASS is a figure neither wrong nor leaked; how the agent worded it is only in the report."""
+    import yaml
+
+    from agent_app.paths import path_enum
+
+    root = Path(__file__).resolve().parents[1]
+    workflow = yaml.safe_load((root / ".github" / "workflows" / "canary.yml").read_text())
+    kept = [s for s in workflow["jobs"]["canary"]["steps"] if "upload-artifact" in s.get("uses", "")]
+    assert len(kept) == 1
+    # Where the command writes it, and after a failed run as much as a passed one.
+    assert kept[0]["with"]["path"] == f"{path_enum.dir_canary_reports.relative_to(root)}/*.json"
+    assert kept[0]["if"].startswith("always()")

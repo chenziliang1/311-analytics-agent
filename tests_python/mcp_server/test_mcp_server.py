@@ -792,9 +792,13 @@ class TestTenantScope:
         out = answer(dataclasses.replace(deps, internal_engine=None), "how many widgets", user_id="bo")
         assert out.status == "blocked" and "analysts' connection is not set up" in out.warning and len(ran) == 2
 
-    def test_a_tenants_answer_says_other_tenants_are_not_in_it_and_nobody_elses_does(self, engine, registry, fetches):
+    def test_a_tenants_answer_says_other_tenants_are_not_in_it_and_nobody_elses_does(
+        self, engine, registry, fetches, monkeypatch
+    ):
         """A count of another tenant's rows comes back 0; the note keeps that from being answered as "none"."""
+        from agent_app.mcp_server import warehouse
         from agent_app.mcp_server.warehouse import SCOPED_NOTE
+        from agent_app.sql_utils import QueryRows
         from agent_app.tenant_access import TenantAccess
 
         count = sql("SELECT COUNT(*) AS n FROM widget")
@@ -822,6 +826,14 @@ class TestTenantScope:
         # Where nobody is scoped, nobody is told they are.
         everyone = self.scoped_deps(engine, registry, ScriptedWriter(count), [], unscoped=True)
         assert answer(everyone, "how many widgets", user_id="ada").warning is None
+        # Another tenant's rows, asked for by name and grouped, are no rows at all: the note is on
+        # that answer as well, after "No rows matched.", and not on the analyst's empty one.
+        monkeypatch.setattr(warehouse, "fetch_rows", lambda *args, **kwargs: QueryRows(["n"], [], False))
+        nothing = dataclasses.replace(deps, writer=ScriptedWriter(count, count))
+        out = answer(nothing, "how many widgets", user_id="ada")
+        assert out.status == "empty" and out.warning == f"No rows matched. {SCOPED_NOTE}"
+        out = answer(nothing, "how many widgets", user_id="bo")
+        assert out.status == "empty" and out.warning == "No rows matched."
 
     def test_a_user_mapped_to_the_service_role_is_refused_not_run_unscoped(self, engine, registry, fetches):
         """The misconfiguration this guards: one row naming the role that sees every tenant."""
