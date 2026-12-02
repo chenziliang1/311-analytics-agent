@@ -285,6 +285,45 @@ class Cli:
             print(f"FAIL  {e}; only TENANT_ROLE_MAP and the default were checked")
         raise SystemExit(0 if report.ok and not table_errors else 1)
 
+    def check_tenant_scope(self, tenant_login: str = "", analyst_login: str = "") -> None:
+        """
+        Ask the warehouse tool the same questions as three users of a scoped
+        deployment and compare what each is answered: a named internal analyst
+        (every tenant), a login mapped to one tenant's role (that tenant, all
+        of it, and nothing of another's even when the SQL names it), and a
+        login nothing is mapped for (refused before any SQL is written).
+
+        Through the tool's own function, with the tenant access, role checks,
+        guard and connections the tool is served with. A script stands in for
+        the SQL writer, so no model is called, and the audit rows are compared
+        here instead of written. Read-only.
+
+        Needs a configuration that scopes its users; for the demo warehouse:
+        TENANT_SCOPE=on TENANT_ROLE_MAP="scope-check-tenant=CITYPULSE_TENANT_DEMO"
+        TENANT_INTERNAL_USERS="scope-check-analyst".
+
+        :param tenant_login: A login mapped to one tenant's role
+            (default scope-check-tenant).
+        :param analyst_login: A login named in TENANT_INTERNAL_USERS
+            (default scope-check-analyst).
+        """
+        from agent_app import scope_check as s
+        from agent_app.api import one
+
+        access = one.config.tenant_access
+        if not access.enabled:
+            raise SystemExit(s.HOW_TO)
+        tenant_login, analyst_login = tenant_login or s.TENANT_LOGIN, analyst_login or s.ANALYST_LOGIN
+        if not access.role_for(analyst_login).internal:
+            raise SystemExit(f"{analyst_login!r} is not named in TENANT_INTERNAL_USERS: there would be no "
+                             "answer over every tenant to compare the others with.")
+        from agent_app.mcp_server.server import build_deps
+
+        deps = build_deps(writer=s.Script(), audit=lambda row: None)
+        report = s.check_tenant_scope(deps, tenant_login, analyst_login)
+        print(s.render(report))
+        raise SystemExit(0 if report.ok else 1)
+
     def check_audit_role(self) -> None:
         """
         Try, on the agent's own connections, what each role may do to the
