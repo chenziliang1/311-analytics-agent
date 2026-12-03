@@ -79,6 +79,8 @@ _TENS = {word: 10 * value for value, word in enumerate("twenty thirty forty fift
 _LARGE = {"thousand": 1e3, "million": 1e6, "billion": 1e9}
 _WORD = "|".join(sorted([*_UNITS, *_TENS, "hundred", *_LARGE], key=len, reverse=True))
 #: A run of them. "thousands of requests" is not one: the word has to end there.
+#: What makes the number words before it a place in a row: "the forty-second row".
+_ORDINAL = re.compile(r"[\s-](?:first|second|third|fourth|fifth|sixth|seventh|eighth|ninth)\b", re.I)
 _SPELLED = re.compile(rf"\b(?:an?\s+)?(?:{_WORD})(?:(?:\s+and\s+|[\s-]+)(?:{_WORD}))*\b", re.I)
 
 
@@ -129,7 +131,8 @@ def _spelled(text: str) -> T.Iterator[tuple[float, bool, str]]:
     """
     Each number ``text`` writes out, whether as a percentage, and the words it
     was written in. "one" on its own is left unread: it is rarely a count
-    ("which one"). So is a size with nothing before it ("a few hundred").
+    ("which one"). So is a size with nothing before it ("a few hundred"), and
+    a place in a row ("the forty-second").
     """
     for match in _SPELLED.finditer(text):
         words = re.findall(r"[a-z]+", match.group(0).lower())
@@ -138,8 +141,13 @@ def _spelled(text: str) -> T.Iterator[tuple[float, bool, str]]:
             words = words[1:]
         if len(words) == 1 and (words[0] == "one" or (not counted and (words[0] == "hundred" or words[0] in _LARGE))):
             continue
+        if _ORDINAL.match(text, match.end()):
+            continue
         percent = _PERCENT_WORD.match(text, match.end())
         written = text[match.start():percent.end() if percent else match.end()]
+        if counted and words[0] != "hundred" and words[0] not in _LARGE:
+            # "a ninety-day window": the article is the window's.
+            written = written.split(None, 1)[1]
         for value in _spelled_values(words):
             yield value, bool(percent), written
 
@@ -387,6 +395,9 @@ _NOT_THAT_VALUE = re.compile(
     r")\s+[$€£]?$",
     re.I,
 )
+#: A length of time after the number: "more than 45 days" is a target or a
+#: window being applied, also when a query returned the 45.
+_DURATION = re.compile(r"[\s-]*(?:business\s+|calendar\s+)?(?:second|minute|hour|day|week|month|year)s?\b", re.I)
 #: How such a phrase is reported, for telling it from a number: see :func:`is_misstated`.
 _MISSTATED = re.compile(r"(?:more|fewer|less|just|well|slightly|a|nearly|almost|close|upwards|in)\b", re.I)
 
@@ -424,6 +435,8 @@ def misstated_values(answer: str, tool_values: T.Iterable[T.Any], question: str 
       is true, and is left alone;
     - a number the user or the query set is a threshold being restated ("more
       than 500 requests" of ``HAVING COUNT(*) > 500``);
+    - so is a length of time ("requests open more than 45 days"), also when
+      the 45 came back from a query as a tenant's target;
     - a sentence with another figure in it may be comparing the two ("968,
       more than 733 in the south"), and is left alone.
 
@@ -443,6 +456,8 @@ def misstated_values(answer: str, tool_values: T.Iterable[T.Any], question: str 
         shown = figures[0]
         qualifier = _NOT_THAT_VALUE.search(sentence[:shown.start])
         if qualifier is None or shown.value in set_by_someone or shown.scale != 1.0 or not _exactly(shown, known):
+            continue
+        if _DURATION.match(sentence, shown.start + len(shown.written)):
             continue
         out.append(f"{' '.join(qualifier.group(1).split())} {shown.written}")
     return out

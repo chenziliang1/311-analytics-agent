@@ -206,8 +206,11 @@ def test_a_number_the_answer_writes_out_is_read_like_one_in_digits():
     # The user's own, and a parameter the query set, however each was written.
     assert unverified_numbers("In ninety days.", results, ["How many in the last 90 days?"]) == []
     assert unverified_numbers("Plants under a hundred and fifty thousand are left out.", [query([], sources=[DEFECT_SCORE])]) == []
-    # Not numbers: see test_words_that_only_look_like_a_number_are_not_one.
+    # Not numbers: see test_words_that_only_look_like_a_number_are_not_one. Nor is a place in a row.
     assert unverified_numbers("Which one? Thousands were made, a few hundred late.", results) == []
+    assert unverified_numbers("North is the forty-second plant on the list.", results) == []
+    # Reported as the number was written, without the article of what it counts.
+    assert unverified_numbers("Over a ninety-day window, a hundred plants ran.", results) == ["ninety", "a hundred"]
 
 
 def test_a_returned_value_put_as_more_or_less_than_it_is():
@@ -223,6 +226,10 @@ def test_a_returned_value_put_as_more_or_less_than_it_is():
     assert unverified_numbers("Plants with more than 2,843 widgets.", results, ["Which made more than 2,843?"]) == []
     filtered = [query([["north", 2843]], sql="SELECT plant, n FROM t WHERE n > 2843")]
     assert unverified_numbers("Plants with more than 2,843 widgets.", filtered) == []
+    # A length of time is a target or a window being applied, also when a query returned it.
+    targets = [query([["north", 45]], sql="SELECT plant, target_days FROM plants")]
+    assert unverified_numbers("Orders open more than 45 days count as late.", targets) == []
+    assert unverified_numbers("North has more than 45 late orders.", targets) == ["more than 45"]
     # Two figures in one sentence may be a comparison; "over" may be "across".
     both = [query([["north", 3100], ["south", 2843]])]
     assert unverified_numbers("North made 3,100, more than 2,843 in the south.", both) == []

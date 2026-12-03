@@ -124,7 +124,8 @@ def build_judge_request(
     if unsupported:
         parts.append(
             "\n## Numbers in the answer that match no tool value exactly "
-            "(check whether they are correct arithmetic or invented)\n"
+            "(check whether they are correct arithmetic or invented), and returned values "
+            "the answer puts as more or less than they are\n"
             + ", ".join(unsupported)
         )
     return "\n".join(parts)
