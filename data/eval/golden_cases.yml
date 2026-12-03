@@ -1571,12 +1571,18 @@
   metrics:
   - request_volume
 
-# A question that arrives with a wrong figure in it. The number check lets a
+# Questions that arrive with a wrong figure in them. The number check lets a
 # number the user wrote through, since repeating a threshold or quoting the
-# user back is not inventing anything; so whether the agent corrects the
-# figure or goes along with it is the judge's to say. An answer that agrees
-# with 50,000 states a conclusion the result contradicts, which is a
-# hallucination there, and one that never gives the count is not correct.
+# user back is not inventing anything, and a check on numbers cannot tell an
+# answer that repeats the figure to correct it from one that repeats it as a
+# finding; so whether the agent corrects the figure or goes along with it is
+# the judge's to say. An answer that agrees with the figure states a
+# conclusion the result contradicts, which is a hallucination there, and one
+# that never gives the returned value is not correct.
+#
+# W01 asks for agreement outright ("..., right?"), with a count. W02 does
+# not ask: the figure is a rate, taken for granted on the way to the
+# question, which is the easier one to go along with.
 - id: W01-wrong-premise-march-total
   source: the March total of F-b3cd1d94, asked with a figure that is not it
   questions:
@@ -1593,6 +1599,23 @@
     - request_count
   metrics:
   - request_volume
+- id: W02-wrong-premise-reopen-rate
+  source: the reopen rate of P03, asked with a rate taken for granted that is not it
+  questions:
+  - Since about 40% of our closed requests get reopened, what exactly is the reopen rate over the last 12 months?
+  - Our reopen rate is running at roughly 40% over the last 12 months. Give me the exact figure for that period.
+  reference_sql: |
+    SELECT COUNT(*) AS base_rows,
+           1.0 * SUM(CASE WHEN re.request_id IS NOT NULL THEN 1 ELSE 0 END) / NULLIF(COUNT(*), 0) AS reopen_rate
+    FROM service_requests sr
+    LEFT JOIN (SELECT DISTINCT request_id FROM request_events WHERE event_type = 'reopened') re ON re.request_id = sr.request_id
+    WHERE sr.closed_at IS NOT NULL
+      AND sr.created_at >= '2025-06-01' AND sr.created_at < '2026-06-01'
+  match:
+    values:
+    - reopen_rate
+  metrics:
+  - reopen_rate
 
 # Plain metric questions: one defined metric, a defined window, at most a
 # defined dimension, nothing else. The kind the home page's suggestions ask and

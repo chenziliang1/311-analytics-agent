@@ -96,6 +96,25 @@ class QueryRows:
     timed_out: bool = False
     #: The connection failed, not the query: running it again may work.
     transient: bool = False
+    #: The warehouse would run nothing, whatever the query said: suspended
+    #: by its resource monitor, none to run on. Running it again will not help.
+    unavailable: bool = False
+
+
+#: Snowflake's codes for a statement it would not run on any warehouse:
+#: 606, no active warehouse; 90073, the warehouse cannot be resumed because
+#: its resource monitor is over its quota.
+_SNOWFLAKE_UNAVAILABLE = frozenset({606, 90073})
+#: The same by its sentence, for the codes not listed. A compilation error
+#: is the query's, whatever it names.
+_NOT_THE_QUERY = re.compile(r"\b(?:warehouse|resource\s+monitor)\b", re.I)
+
+
+def _warehouse_unavailable(dialect: str, orig: T.Any, message: str) -> bool:
+    """Whether a failed statement failed because the warehouse would run nothing: see ``QueryRows.unavailable``."""
+    if dialect != "snowflake" or "compilation error" in message.lower():
+        return False
+    return getattr(orig, "errno", None) in _SNOWFLAKE_UNAVAILABLE or bool(_NOT_THE_QUERY.search(message))
 
 
 def _plain(value):
@@ -200,8 +219,10 @@ def fetch_rows(
                     or dialect == "snowflake"
                 )
             )
+            message = e._message()
             return QueryRows(
-                [], [], False, error=e._message(), timed_out=timed_out, transient=transient
+                [], [], False, error=message, timed_out=timed_out, transient=transient,
+                unavailable=not timed_out and _warehouse_unavailable(dialect, orig, message),
             )
         except Exception as e:  # pragma: no cover
             return QueryRows([], [], False, error=str(e))

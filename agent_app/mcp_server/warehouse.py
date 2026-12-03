@@ -148,8 +148,20 @@ def role_table_source(engine: sa.Engine, table: str) -> T.Callable[[], list[tupl
     return read
 
 
+#: What the agent is told when the warehouse, or the model that writes its
+#: queries, would not work at all. The sentence the database or the provider
+#: gave names the warehouse, its resource monitor, the account or the model,
+#: and an agent repeats what it is given: seen live, a visitor was told which
+#: monitor was over its quota. That sentence goes to the audit log
+#: (``attempts``); this one goes to the agent.
+UNAVAILABLE = (
+    "The warehouse tool is temporarily unavailable. Nothing is wrong with the question, so do not rephrase it "
+    "and do not call the tool again: say that the data cannot be reached right now, and suggest trying again later."
+)
+
+
 def _run_compiled(
-    deps: WarehouseDeps, intent: str, match: Match, run_as: dict, version: str, sources: list
+    deps: WarehouseDeps, intent: str, match: Match, run_as: dict, version: str, sources: list, attempts: list[dict]
 ) -> WarehouseQueryOutput | None:
     """The fast path's result, or None when the writer should take the question."""
     plan = plan_fast_path(deps.registry, intent, match)
@@ -167,6 +179,12 @@ def _run_compiled(
     if guarded.blocked:
         return None
     result = read(deps, guarded.sql, deps.max_rows, run_as)
+    if result.unavailable:
+        # The writer's query would meet the same warehouse.
+        attempts.append(_attempt("unavailable", result.error))
+        return WarehouseQueryOutput(
+            status="sql_error", sql=guarded.sql, warning=UNAVAILABLE, semantic_layer_version=version, path="compiled",
+        )
     if result.error or result.timed_out:
         return None
     notes = list(plan.warnings) + list(guarded.warnings)
@@ -381,7 +399,7 @@ def answer(
             ))
 
     if deps.fast_path:
-        compiled = _run_compiled(deps, intent, match, run_as, version, sources)
+        compiled = _run_compiled(deps, intent, match, run_as, version, sources, attempts)
         if compiled is not None:
             return finish(compiled)
         # Anything the compiler could not do, or a compiled query that
@@ -398,9 +416,10 @@ def answer(
         try:
             reply = parse_reply(deps.writer(request))
         except Exception as e:
+            attempts.append(_attempt("writer_error", f"{type(e).__name__}: {e}"))
             return finish(WarehouseQueryOutput(
                 status="sql_error",
-                warning=f"The query writer failed: {type(e).__name__}: {e}",
+                warning=UNAVAILABLE,
                 semantic_layer_version=version,
             ))
         if reply.refusal:
@@ -486,11 +505,14 @@ def answer(
                 warning=f"The query ran past {deps.timeout_seconds}s. Narrow the window or add a filter.",
                 semantic_layer_version=version,
             ))
-        if result.error and result.transient:
+        if result.error and (result.transient or result.unavailable):
+            # Twice without a connection, or a warehouse that will run
+            # nothing: no rewrite fixes either, so the writer is not asked.
+            attempts.append(_attempt("transient" if result.transient else "unavailable", result.error))
             return finish(WarehouseQueryOutput(
                 status="sql_error",
                 sql=guarded.sql,
-                warning=f"The warehouse connection failed twice: {result.error}",
+                warning=UNAVAILABLE,
                 semantic_layer_version=version,
             ))
         if result.error and db_retries == 0:

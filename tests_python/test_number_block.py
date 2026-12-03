@@ -92,14 +92,14 @@ def agent_saying(*steps):
     return agent, model
 
 
-def body(earlier_pairs=0):
+def body(earlier_pairs=0, question="Widgets by plant?"):
     messages = []
     for i in range(earlier_pairs):
         messages += [
             {"id": f"u{i}", "role": "user", "parts": [{"type": "text", "text": f"question {i}"}]},
             {"id": f"a{i}", "role": "assistant", "parts": [{"type": "text", "text": f"answer {i}"}]},
         ]
-    messages.append({"id": "u", "role": "user", "parts": [{"type": "text", "text": "Widgets by plant?"}]})
+    messages.append({"id": "u", "role": "user", "parts": [{"type": "text", "text": question}]})
     return RequestBody(id="c", messages=messages)
 
 
@@ -158,6 +158,19 @@ def test_a_second_answer_that_fails_too_is_replaced_by_the_results():
     assert (result.withheld, result.number_retries, result.blocked_numbers) == (True, 1, ["2,500"])
     assert result.unverified_numbers == [] and [t["result_id"] for t in result.tables] == ["r1"]
     assert len(model.seen) == 3  # one more try, not a loop
+
+
+def test_the_notice_is_in_the_language_of_the_question():
+    """Seen live: a question in German, withheld with an English sentence."""
+    question = "Wie viele Widgets wurden in den beiden Werken gebaut?"
+    agent, model = agent_saying(BY_PLANT, "Etwa 2.500 insgesamt.", "Etwa 2.600 insgesamt.")
+    result = run_agent_turn(agent, body(question=question), numbers=BLOCK)
+    assert result.withheld and result.blocked_numbers == ["2.500"]
+    assert result.answer.startswith("Ich konnte nicht jede Zahl") and result.answer.endswith("[RESULT:r1]")
+    # Written the German way, what the query returned is not held back at all.
+    agent, model = agent_saying(BY_PLANT, "Nord baute 1.204 und Süd 987.\n\n[RESULT:r1]")
+    result = run_agent_turn(agent, body(question=question), numbers=BLOCK)
+    assert (result.withheld, result.number_retries) == (False, 0) and result.answer.startswith("Nord baute 1.204")
 
 
 def test_with_no_result_to_show_the_user_is_asked_to_ask_again():

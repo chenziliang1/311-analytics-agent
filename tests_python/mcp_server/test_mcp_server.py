@@ -261,10 +261,54 @@ def test_connection_down_twice_is_an_error(engine, registry, monkeypatch):
         lambda *a, **k: QueryRows([], [], False, error="no route to host", transient=True),
     )
     writer = ScriptedWriter(sql("SELECT COUNT(*) AS n FROM widget"))
-    out = answer(make_deps(engine, registry, writer, []), "how many widgets")
+    log = []
+    out = answer(make_deps(engine, registry, writer, log), "how many widgets")
     assert out.status == "sql_error"
-    assert "connection failed twice" in out.warning
+    # The agent is told it is unavailable; what the driver said is the log's.
+    assert out.warning == warehouse.UNAVAILABLE and "no route" not in out.warning
+    assert [a["kind"] for a in log[0]["attempts"]] == ["transient", "transient"]
+    assert log[0]["attempts"][-1]["reason"] == "no route to host"
     assert len(writer.requests) == 1
+
+
+def test_a_warehouse_that_will_run_nothing_is_not_the_query(engine, registry, monkeypatch):
+    """
+    Seen live: the warehouse was suspended by its resource monitor, the
+    writer was asked to fix a query nothing was wrong with, and the agent
+    then told a visitor which monitor was over its quota.
+    """
+    from agent_app.mcp_server import warehouse
+    from agent_app.sql_utils import QueryRows
+
+    said = "090073 (22000): Warehouse 'WH' cannot be resumed because resource monitor 'CAP' has exceeded its quota."
+    monkeypatch.setattr(
+        warehouse, "fetch_rows", lambda *a, **k: QueryRows([], [], False, error=said, unavailable=True)
+    )
+    writer = ScriptedWriter(sql("SELECT COUNT(*) AS n FROM widget"), sql("SELECT COUNT(*) AS n FROM widget"))
+    log = []
+    out = answer(make_deps(engine, registry, writer, log), "how many widgets")
+    assert out.status == "sql_error" and out.warning == warehouse.UNAVAILABLE
+    assert "CAP" not in out.warning and "WH'" not in out.warning
+    # No repair round: there is nothing for the writer to fix.
+    assert len(writer.requests) == 1
+    assert log[0]["attempts"] == [{"kind": "unavailable", "reason": said}]
+
+
+def test_snowflake_says_which_failures_are_the_warehouse_and_not_the_query():
+    from agent_app.sql_utils import _warehouse_unavailable
+
+    class Orig:
+        def __init__(self, errno):
+            self.errno = errno
+
+    quota = "090073 (22000): Warehouse 'WH' cannot be resumed because resource monitor 'CAP' has exceeded its quota."
+    assert _warehouse_unavailable("snowflake", Orig(90073), quota)
+    assert _warehouse_unavailable("snowflake", Orig(606), "000606 (57P03): No active warehouse selected in the current session.")
+    assert _warehouse_unavailable("snowflake", Orig(3001), "Insufficient privileges to operate on warehouse 'WH'")
+    # The query's own mistake, even where it names something called a warehouse.
+    assert not _warehouse_unavailable("snowflake", Orig(904), "000904 (42000): SQL compilation error: invalid identifier 'WAREHOUSE'")
+    assert not _warehouse_unavailable("snowflake", Orig(100051), "100051 (22012): Division by zero")
+    assert not _warehouse_unavailable("postgresql", Orig(None), 'relation "warehouse" does not exist')
 
 
 def test_sql_error_twice_gives_up(engine, registry):
@@ -313,9 +357,14 @@ def test_writer_exception_is_a_status(engine, registry):
     def broken(_):
         raise RuntimeError("model unavailable")
 
-    out = answer(make_deps(engine, registry, broken, []), "anything")
+    from agent_app.mcp_server import warehouse
+
+    log = []
+    out = answer(make_deps(engine, registry, broken, log), "anything")
     assert out.status == "sql_error"
-    assert "model unavailable" in out.warning
+    # What the provider said (a model id, an account's balance) is the log's.
+    assert out.warning == warehouse.UNAVAILABLE and "model unavailable" not in out.warning
+    assert log[0]["attempts"] == [{"kind": "writer_error", "reason": "RuntimeError: model unavailable"}]
 
 
 def test_parse_reply():
@@ -658,6 +707,23 @@ class TestFastPath:
         deps = dataclasses.replace(make_deps(engine, registry, writer, []), fast_path=True, allowed_tables={"owner"})
         out = answer(deps, "the overall defect rate")
         assert out.status == "ok" and out.path == "writer" and len(writer.requests) >= 1
+
+    def test_a_warehouse_that_will_run_nothing_is_not_handed_to_the_writer(self, engine, registry, monkeypatch):
+        """The writer's query would meet the same warehouse: it is not asked, and the turn is logged."""
+        from agent_app.mcp_server import warehouse
+        from agent_app.sql_utils import QueryRows
+
+        said = "090073 (22000): Warehouse 'WH' cannot be resumed because resource monitor 'CAP' has exceeded its quota."
+        monkeypatch.setattr(
+            warehouse, "fetch_rows", lambda *a, **k: QueryRows([], [], False, error=said, unavailable=True)
+        )
+        writer = ScriptedWriter()
+        log = []
+        deps = dataclasses.replace(make_deps(engine, registry, writer, log), fast_path=True)
+        out = answer(deps, "defect rate by line in the first quarter")
+        assert out.status == "sql_error" and out.path == "compiled" and out.warning == warehouse.UNAVAILABLE
+        assert writer.requests == []
+        assert log[0]["status"] == "sql_error" and log[0]["attempts"] == [{"kind": "unavailable", "reason": said}]
 
 
 class TestTenantScope:
