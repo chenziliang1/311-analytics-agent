@@ -88,6 +88,19 @@ jobs:
           report=$(ls tmp/eval/*.json)
           jq -e '.metrics.sql_accuracy != null and .metrics.sql_accuracy >= .thresholds.sql_accuracy' "$report" > /dev/null \
             || { echo "::error::Result matching is below its threshold; see the summary."; exit 1; }
+      - name: Say so when latency is over its target
+        if: always() && steps.secrets.outputs.run == 'true'
+        # Not a gate: with sixteen runs the p95 is the slowest run, and one
+        # slow model call would fail a change that slowed nothing. A warning
+        # on the run's page is what a reviewer needs to go and look.
+        run: |
+          report=$(ls tmp/eval/*.json 2>/dev/null | head -1)
+          [ -n "$report" ] || exit 0
+          if jq -e '.metrics.p95_latency_seconds != null and .metrics.p95_latency_seconds > .thresholds.p95_latency_seconds' "$report" > /dev/null; then
+            line=$(jq -r '"p95 latency is \(.metrics.p95_latency_seconds * 10 | round / 10) s over these runs, above the \(.thresholds.p95_latency_seconds) s target (p50 \(.metrics.p50_latency_seconds * 10 | round / 10) s). Slowest: \([.cases[] | select(.seconds != null)] | sort_by(-.seconds) | .[:3] | map("\(.case_id) \(.seconds * 10 | round / 10) s") | join(", "))."' "$report")
+            echo "::warning title=Latency over target::$line This check does not gate latency; the full eval does."
+            echo "LATENCY_NOTE=$line" >> "$GITHUB_ENV"
+          fi
       - name: Summary
         if: always() && steps.secrets.outputs.run == 'true'
         run: |
@@ -97,6 +110,7 @@ jobs:
             sed -n '/ runs, /,/^Report:/p' grade.log
             echo '```'
             echo 'Only sql_accuracy decides this check. Latency and citation are shown, not gated.'
+            if [ -n "$LATENCY_NOTE" ]; then echo; echo "**Latency over target.** $LATENCY_NOTE"; fi
           } >> "$GITHUB_STEP_SUMMARY"
       - uses: actions/upload-artifact@v7
         if: always() && steps.secrets.outputs.run == 'true'
