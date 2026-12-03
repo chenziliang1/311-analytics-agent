@@ -22,7 +22,10 @@ filters:
   - sc.is_other = 1
 time_column: sr.created_at
 closed_time_column: sr.closed_at
-synonyms: [misroute rate, misroutes, misrouted, other misroutes, other drift, other bucket, catch-all, 误分类率]
+# The agent also asks in the definition's own words ("closed Other requests that
+# mention a strong category word"), without the word misroute.
+synonyms: [misroute rate, misroutes, misrouted, other misroutes, other drift, other bucket, catch-all,
+           strong category word, strong category words, landed in other, 误分类率]
 notes: >
   Other is service_categories.is_other = 1, routed to the slower general queue.
   The strong category words are pothole, streetlight, graffiti, dumping, noise and
