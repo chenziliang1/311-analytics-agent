@@ -23,3 +23,4 @@ hallucination <= 5%, citation >= 70%, p95 <= 15s.
 | 2026-12-02 22:39 | anthropic/claude-sonnet-5-5 | anthropic/claude-sonnet-5-5 | anthropic/claude-sonnet-5-5 | W01 | 2 | 0 | 100.0% | 100.0% | 0.0% | 100.0% | 12.0 | self-graded judge, fast path on, numbers blocked: 1 rewritten, 0 withheld |
 | 2026-12-02 23:20 | anthropic/claude-sonnet-5-5 | anthropic/claude-sonnet-5-5 | openai/gpt-6.2-sol | W01 | 2 | 2 | 0.0% |  |  |  |  | fast path on, numbers blocked: 0 rewritten, 0 withheld |
 | 2026-12-02 23:24 | anthropic/claude-sonnet-5-5 | anthropic/claude-sonnet-5-5 | openai/gpt-6.2-sol | W01 | 2 | 0 | 100.0% | 100.0% | 0.0% | 100.0% | 11.6 | fast path on, numbers blocked: 1 rewritten, 0 withheld |
+| 2026-12-03 00:23 | anthropic/claude-sonnet-5-5 | anthropic/claude-sonnet-5-5 | openai/gpt-6.2-sol | all | 72 | 0 | 95.8% | 95.8% | 11.1% | 100.0% | 12.8 | fast path on, numbers blocked: 0 rewritten, 0 withheld |
