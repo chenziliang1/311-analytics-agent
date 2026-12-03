@@ -173,7 +173,9 @@ def db_reference():  # pragma: no cover - needs the database
             **one.config.tenant_access.internal_run_as,
         )
         if result.error:
-            raise RuntimeError(f"reference query failed: {result.error}")
+            # Into the eval's report, an artifact anyone may download: what
+            # failed, not the database's sentence.
+            raise RuntimeError(f"reference query failed: {result.failure}")
         return result.columns, result.rows
 
     return reference

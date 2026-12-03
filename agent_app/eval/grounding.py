@@ -505,6 +505,11 @@ _MOST_COUNTED = re.compile(
     r"(?![\w'’-]*(?:ly|ed|ing|ous|ive|ful|ent|ant|al|ic|able|ible)\b)[a-z]",
     re.I,
 )
+#: Or what most of them did, or which of them most are: "most breached SLA",
+#: "most closed requests were on time".
+_MOST_DID = re.compile(
+    r"\s+(?:breached|missed|violated|closed|resolved|completed|reopened|escalated|misrouted|misclassified)\b", re.I
+)
 #: "a quarter of 2026" is three months, and "a quarter of a million" is a number.
 _OF_A_PERIOD = re.compile(
     r"\s+of\s+(?:(?:(?:the|a|this|last|that|each|next)\s+)?(?:(?:fiscal|calendar)\s+)?(?:year|fy|19\d\d|20\d\d)"
@@ -615,7 +620,9 @@ def _worded(text: str) -> T.Iterator[_Claim]:
             if _OF.match(text, match.end()):
                 if _MOST_OF_A_WHILE.match(text, match.end()):
                     continue
-            elif not (_CLAUSE_START.search(text, 0, match.start()) and _MOST_COUNTED.match(text, match.end())):
+            elif not _CLAUSE_START.search(text, 0, match.start()) or not (
+                _MOST_COUNTED.match(text, match.end()) or _MOST_DID.match(text, match.end())
+            ):
                 continue
             value, said, own_side, plurality, quantifier = 0.5, _SAID["most"], "up", True, True
         elif match["part"]:
@@ -1007,6 +1014,68 @@ def _measure(cell: T.Any) -> float | None:
     return None
 
 
+#: What a column is the share or the count of, where its name says, and how
+#: a sentence says the same thing: the side of a share it is about. Late and
+#: on time, open and closed, wrong and right are the two sides of one thing
+#: (-1 and 1); the others have the one.
+_SIDES: tuple[tuple[str, int, re.Pattern], ...] = tuple(
+    (family, side, re.compile(rf"\b(?:{words})\b", re.I))
+    for family, side, words in (
+        ("on time", -1, r"breach\w*|late|overdue|miss(?:ed|es|ing)?|violat\w*"),
+        (
+            "on time",
+            1,
+            r"on[ -]time|in time|timely|within (?:the |their |its |an? )?(?:sla\w*|targets?|deadlines?|standards?)|met|meets?|"
+            r"meeting|complian\w*|complied",
+        ),
+        ("closed", -1, r"open|unresolved|pending|outstanding"),
+        ("closed", 1, r"closed|resolved|completed"),
+        ("right", -1, r"inaccura\w*|incorrect\w*|wrong\w*|errors?|misclassif\w*|mislabel\w*"),
+        ("right", 1, r"accura\w*|correct\w*"),
+        ("reopened", 1, r"re-?open\w*"),
+        ("escalated", 1, r"escalat\w*"),
+        ("misrouted", 1, r"mis-?rout\w*"),
+        ("repeat", 1, r"repeat\w*"),
+        ("duplicate", 1, r"duplicat\w*"),
+    )
+)
+#: A side said of the things counted and not of the share: the "late" of
+#: "three quarters of late requests stayed closed" (a word before a plural),
+#: and the "reopens" of "most reopens came within a month".
+_SAID_OF_THE_THINGS = re.compile(r"[\w-]+\s+(?:service\s+)?[\w-]+(?<!s)s\b", re.I)
+_THE_THINGS_NEXT = re.compile(r"\s*(?:of\s+)?(?:(?:the|all|these|those|its|their)\s+)*[\w-]+(?<!s)s\b", re.I)
+#: Words that turn a side into the other one, or to what is left of it.
+_TURNED = re.compile(
+    r"\b(?:not|no|non|never|without|none|neither|nor|cannot|fail\w*|lack\w*|rest|remainder|remaining|instead|rather|"
+    r"except\w*|exclud\w*|avoid\w*|escap\w*|free|clear|beat|before|under|below|inside|short)\b|n['’]t\b",
+    re.I,
+)
+#: Where the part of a sentence that a share is said in ends.
+_CLAUSE_ENDS = re.compile(r"[,;:()—–]|\s-\s|\b(?:so|while|whereas|but|and|which|meaning|versus|vs|against|compared)\b", re.I)
+
+
+def _sides(text: str) -> set[tuple[str, int]]:
+    found = {(family, side) for family, side, said in _SIDES if said.search(text)}
+    # Both sides of one thing in a breath do not say which is meant.
+    return {(family, side) for family, side in found if (family, -side) not in found}
+
+
+def _side_said(sentence: str, span: tuple[int, int]) -> set[tuple[str, int]]:
+    """
+    Which side of a share the words around ``span`` say it is of: late, of
+    "most closed requests breached SLA". None where they deny it ("did not
+    breach"), and none in a language other than English.
+    """
+    start = max((ends.end() for ends in _CLAUSE_ENDS.finditer(sentence, 0, span[0])), default=0)
+    ends = _CLAUSE_ENDS.search(sentence, span[1])
+    before, after = sentence[start : span[0]], sentence[span[1] : ends.start() if ends else len(sentence)]
+    if _TURNED.search(before) or _TURNED.search(after):
+        return set()
+    things = _THE_THINGS_NEXT.match(after)
+    after = after[things.end() if things else 0 :]
+    return _sides(_SAID_OF_THE_THINGS.sub(" ", f"{before} {after}"))
+
+
 def _singular(word: str) -> str:
     if word.endswith("ies") and len(word) > 4:
         return word[:-3] + "y"
@@ -1044,6 +1113,8 @@ class _Shape:
         label_columns -= number_columns
         self.share_columns = {j for j in number_columns if _name_words(names[j]) & _SHARE_COLUMN}
         self.ratio_columns = {j for j in number_columns if _name_words(names[j]) & _RATIO_COLUMN}
+        #: Which side of what each column is, where its name says ("sla_breach_rate": late).
+        self.sides = {j: sides for j in number_columns for sides in [_sides(_spoken(names[j]))] if sides}
         #: What the rows are, by the last word of a label's column ("city",
         #: the "bucket" of "reopen_bucket"), and what is counted in them
         #: ("request", the "reopen" of "reopens").
@@ -1122,6 +1193,29 @@ class _Shape:
             for j, n in self.numbers[i].items():
                 yield i, j, n
 
+    def bears_out(self, said: set, j: int, of: int | None = None) -> tuple[bool, bool]:
+        """
+        Whether a share that column ``j`` is the part of (of column ``of``,
+        where it is of a column) may be what a sentence that says the side
+        ``said`` is about, and whether what is left of that share may be.
+        Both where it says none. Else a column named for that side is held
+        to the share itself, one named for the other side to what is left
+        of it, and no other column is what the sentence is about.
+        """
+        if not said:
+            return True, True
+        sides = self.sides.get(j, set()) - self.sides.get(of, set())
+        return bool(sides & said), any((family, -side) in said for family, side in sides)
+
+    def is_about(self, said: set, rates: bool = False) -> bool:
+        """Whether a column here (with ``rates``, one that is a rate) is named for a side in ``said`` or for its other side."""
+        return any(
+            (family, side) in said or (family, -side) in said
+            for j, sides in self.sides.items()
+            if not rates or (j in self.share_columns and j not in self.shared_out)
+            for family, side in sides
+        )
+
     def is_share(self, i: int, j: int) -> bool:
         """Whether a whole number there may be a percentage: a count of 47 is not "nearly half"."""
         return not self.names_known or j in self.share_columns or j in self._typed[i]
@@ -1151,6 +1245,11 @@ class _Results:
       of a returned rate, and of a column's total only where no row is
       named: "north made more than half" is not borne out by north's small
       share of the total;
+    - a sentence that says a side a column is named for is held to that
+      column: "most breached SLA" of an ``sla_breach_rate`` of 0.25 is not
+      borne out by the 0.75 that did not, nor by another column of the row,
+      and "most met SLA" is borne out by what is left of that rate and not
+      by the rate ("most did not breach" says no side: both, as before);
     - one value against another ("twice as many", "halved", "half of
       north's") is two values of one row or of one column, between the
       named rows when several are named and from a named row to any other
@@ -1190,29 +1289,34 @@ class _Results:
         low, high = low - 1e-9, high + 1e-9
         named = [shape.named_in(_spoken(sentence)) for shape in self._shapes]
         picked = [rows or range(len(shape.numbers)) for shape, rows in zip(self._shapes, named)]
-        if claim.plurality and self._largest(named):
+        said = _side_said(sentence, claim.span) if claim.kind == "share" else set()
+        if not any(shape.is_about(said) for shape in self._shapes):
+            # No column is named for that side: nothing says where to look.
+            said = set()
+        if claim.plurality and self._largest(named, said):
             return True
-        if self._returned(claim, picked, low, high):
+        if self._returned(claim, picked, low, high, said):
             return True
         if not claim.of_whole:
             return any(low <= ratio <= high for ratio in self._against_each_other(named, picked))
-        if any(low <= share <= high for share in self._parts(named, picked)):
+        if any(low <= share <= high for share in self._parts(named, picked, said)):
             return True
         return self._of_the_rows(sentence[claim.span[1]:], named, low, high)
 
-    def _returned(self, claim: _Claim, picked: list, low: float, high: float) -> bool:
+    def _returned(self, claim: _Claim, picked: list, low: float, high: float, said: set) -> bool:
         """A value that is the share (0.47, or 47) or the multiple (2.1) itself."""
         share = claim.kind == "share"
         for shape, rows in zip(self._shapes, picked):
             for i, j, n in shape.cells(rows):
                 part = n if 0 < n < 1 else n / 100.0 if 1 < n <= 100 and shape.is_share(i, j) else None
-                if share and part is not None and low <= part <= high:
+                itself, left = shape.bears_out(said, j)
+                if itself and share and part is not None and low <= part <= high:
                     return True
                 # "Most met the target" and "four in five were on time" of a
                 # breach rate of 0.2: what is left of a rate, as "80%" is
                 # one step of arithmetic on it. Never what is left of one
                 # group's share of them all, which is the other groups.
-                if share and part is not None and low <= 1 - part <= high and j not in shape.shared_out:
+                if left and share and part is not None and low <= 1 - part <= high and j not in shape.shared_out:
                     return True
                 if not share and low <= n <= high and (not n.is_integer() or shape.is_ratio(i, j)):
                     return True
@@ -1223,26 +1327,38 @@ class _Results:
                 return True
         return False
 
-    def _parts(self, named: list, picked: list) -> T.Iterator[float]:
-        """Every share of a whole the results hold, among the rows ``picked``."""
-        across: list[tuple[int, float]] = []
+    def _parts(self, named: list, picked: list, said: set) -> T.Iterator[float]:
+        """Every share of a whole the results hold, among the rows ``picked``, that may be of the side ``said``."""
+        across: list[tuple[int, float, bool, bool]] = []
+
+        def of_another(shape: _Shape, j: int, n: float, of: int | None = None) -> tuple[bool, bool]:
+            # Held to a column, a rate is the share already and no part of a count.
+            return (False, False) if n < 1 and said else shape.bears_out(said, j, of)
+
         for t, (shape, rows) in enumerate(zip(self._shapes, picked)):
             is_named = bool(named[t])
+            itself = {j for j in shape.tops if shape.bears_out(said, j)[0]}
             for i in rows:
-                values = list(shape.numbers[i].values())
+                values = sorted((n, j) for j, n in shape.numbers[i].items())
                 # Two values of one row: 1,400 late of 2,843, and the 1,443 that are not.
-                for a, b in itertools.combinations(values, 2):
-                    if a != b:
-                        yield min(a, b) / max(a, b)
-                        yield 1 - min(a, b) / max(a, b)
+                for (a, j), (b, of) in itertools.combinations(values, 2):
+                    part, left = of_another(shape, j, a, of)
+                    if a != b and part:
+                        yield a / b
+                    if a != b and left:
+                        yield 1 - a / b
                 if len(values) >= 3:
-                    yield from (n / sum(values) for n in values)
+                    yield from (n / sum(n for n, _ in values) for n, j in values if shape.bears_out(said, j)[0])
             for i, j, n in shape.cells(rows):
                 whole = shape.wholes.get(j)
+                part, left = shape.bears_out(said, j)
                 if whole and n < whole:
-                    yield n / whole
-                    if not is_named:
+                    if part:
+                        yield n / whole
+                    if left and not is_named:
                         yield 1 - n / whole
+                if not part:
+                    continue
                 if is_named and shape.whole_rows.get(j) == i:
                     # The row named is the whole: "of the 1,000 in total, half are north's".
                     yield from (other / n for cells in shape.numbers for other in (cells.get(j, 0),) if 0 < other < n)
@@ -1250,25 +1366,28 @@ class _Results:
                 # Two named rows, one column, the larger of them the largest
                 # there is: "north's 500 of the 1,000 for all plants".
                 for (i, j, a), (k, l, b) in itertools.combinations(shape.cells(rows), 2):
-                    if i != k and j == l and a != b and max(a, b) >= shape.tops.get(j, math.inf):
+                    if i != k and j == l and j in itself and a != b and max(a, b) >= shape.tops.get(j, math.inf):
                         yield min(a, b) / max(a, b)
                 # And the named rows together: "potholes and graffiti make up half".
                 for j, whole in shape.wholes.items():
                     together = sum(shape.numbers[i].get(j, 0) for i in rows if shape.whole_rows.get(j) != i)
-                    if 0 < together < whole:
+                    if 0 < together < whole and j in itself:
                         yield together / whole
             if not is_named:
                 for j, partials in shape.running.items():
-                    yield from (partial / shape.wholes[j] for partial in partials if partial < shape.wholes[j])
-            across += [(t, n) for _, _, n in shape.cells(rows)][:_DERIVATION_VALUES]
-            across += [(t, whole) for whole in shape.wholes.values()]
+                    if j in itself:
+                        yield from (partial / shape.wholes[j] for partial in partials if partial < shape.wholes[j])
+            across += [(t, n, *of_another(shape, j, n)) for _, j, n in shape.cells(rows)][:_DERIVATION_VALUES]
+            across += [(t, whole, *of_another(shape, j, whole)) for j, whole in shape.wholes.items()]
         # Two results, an earlier turn's values, the user's own numbers:
         # nothing says which is a part of which, so any two may be.
-        across += [(-1 - k, n) for k, n in enumerate(self._loose)]
-        for (t, a), (u, b) in itertools.combinations(across[: 2 * _DERIVATION_VALUES], 2):
-            if t != u and a != b:
-                yield min(a, b) / max(a, b)
-                yield 1 - min(a, b) / max(a, b)
+        across += [(-1 - k, n, True, True) for k, n in enumerate(self._loose)]
+        for one, other in itertools.combinations(across[: 2 * _DERIVATION_VALUES], 2):
+            (t, a, part, left), (u, b, _, _) = sorted((one, other), key=lambda value: value[1])
+            if t != u and a != b and part:
+                yield a / b
+            if t != u and a != b and left:
+                yield 1 - a / b
 
     def _against_each_other(self, named: list, picked: list) -> T.Iterator[float]:
         """
@@ -1312,14 +1431,18 @@ class _Results:
                 return True
         return False
 
-    def _largest(self, named: list) -> bool:
+    def _largest(self, named: list, said: set) -> bool:
         """Whether "most" may mean the largest group: a named row that is its column's, or several rows and none named."""
         if not any(named):
-            return any(len(shape.numbers) > 1 for shape in self._shapes)
+            # "Most breached SLA" of a breach rate for each group is about the rate.
+            rates = any(shape.is_about(said, rates=True) for shape in self._shapes)
+            return not rates and any(len(shape.numbers) > 1 for shape in self._shapes)
         # Of counts, or of the parts of a whole: the group with the highest
         # rate is not where most of anything is.
         return any(
-            n >= shape.peaks.get(j, math.inf) and (j in shape.shared_out or (n >= 1 and j not in shape.share_columns))
+            n >= shape.peaks.get(j, math.inf)
+            and (j in shape.shared_out or (n >= 1 and j not in shape.share_columns))
+            and shape.bears_out(said, j)[0]
             for shape, rows in zip(self._shapes, named)
             for _, j, n in shape.cells(rows)
         )

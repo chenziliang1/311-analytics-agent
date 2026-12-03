@@ -433,6 +433,78 @@ def test_one_in_four_most_and_the_majority_are_shares():
     assert unverified_numbers("Most questions about widgets I can answer.", []) == []
 
 
+def test_what_is_left_of_a_share_is_its_other_side():
+    """
+    A late share of 0.25 bears out "three quarters were on time" and never
+    "most were late": a sentence that says the side a column is named for is
+    held to that column, and to the share itself or to what is left of it.
+    """
+    late = [query([[0.25]], sql="SELECT AVG(late) FROM widget", columns=["late_share"])]
+    assert unverified_numbers("Most widgets shipped late.", late) == ["Most"]
+    assert unverified_numbers("Three quarters of the widgets were late.", late) == ["Three quarters"]
+    assert unverified_numbers("A quarter of the widgets were late.", late) == []
+    # The other side, in its own words or by a denial.
+    assert unverified_numbers("Most widgets shipped on time.", late) == []
+    assert unverified_numbers("Three quarters were not late.", late) == []
+    assert unverified_numbers("Three quarters shipped without being late.", late) == []
+    assert unverified_numbers("Three quarters met the deadline.", late) == []
+    assert unverified_numbers("The rest, three quarters, were not.", late) == []
+    # The side is read where the share is said, and not from the clause beside it.
+    assert unverified_numbers("A quarter were late, so three quarters shipped on time.", late) == []
+    assert unverified_numbers("Three quarters shipped on time, while a quarter were late.", late) == []
+    assert unverified_numbers("A quarter were late and most were on time.", late) == []
+    # Both sides in one breath say nothing about which is meant.
+    assert unverified_numbers("A late share of 25% means three quarters were on time.", late) == []
+    # A column named for the other side.
+    on_time = [query([[0.8]], sql="SELECT AVG(on_time) FROM widget", columns=["on_time_rate"])]
+    assert unverified_numbers("Most widgets shipped on time.", on_time) == []
+    assert unverified_numbers("About one in five shipped late.", on_time) == []
+    assert unverified_numbers("About one in five shipped on time.", on_time) == ["About one in five"]
+    # And the other side of a column: what is left of it, and not the share.
+    mostly_late = [query([[0.75]], sql="SELECT AVG(late) FROM widget", columns=["late_share"])]
+    assert unverified_numbers("Most widgets shipped on time.", mostly_late) == ["Most"]
+    assert unverified_numbers("Most widgets shipped late.", mostly_late) == []
+    assert unverified_numbers("Most breached the deadline.", mostly_late) == []
+    assert unverified_numbers("Most breached the deadline.", late) == ["Most"]
+    # A side said of the things counted is not said of the share.
+    reopened = [query([[1000, 0.25]], sql="SELECT COUNT(*), AVG(reopened) FROM widget_repair WHERE closed", columns=["closed_repairs", "reopen_rate"])]
+    assert unverified_numbers("Three quarters of closed tickets stayed that way.", reopened) == []
+    assert unverified_numbers("Three quarters of closed tickets were reopened.", reopened) == ["Three quarters"]
+    assert unverified_numbers("One in four closed tickets was reopened.", reopened) == []
+    # Counts are held the same way: 250 late of 1,000.
+    counts = [query([[1000, 250]], sql="SELECT COUNT(*), SUM(late) FROM widget", columns=["widgets", "late_widgets"])]
+    assert unverified_numbers("A quarter of the widgets were late.", counts) == []
+    assert unverified_numbers("Three quarters of the widgets were late.", counts) == ["Three quarters"]
+    assert unverified_numbers("Three quarters of the widgets were on time.", counts) == []
+    # No other column of the row stands in: 1,000 closed, 250 late, a rate of 0.25.
+    row = [query([[1000, 250, 0.25]], sql="SELECT COUNT(*), SUM(late), AVG(late) FROM widget_repair", columns=["closed_repairs", "late_repairs", "late_rate"])]
+    assert unverified_numbers("Most closed repairs were late.", row) == ["Most"]
+    assert unverified_numbers("The majority of repairs were late.", row) == ["majority"]
+    assert unverified_numbers("Most closed repairs were on time.", row) == []
+    assert unverified_numbers("One in four closed repairs was late.", row) == []
+    # A rate for each group: "most" is about the rate, of the row named.
+    columns = ["plant", "closed_repairs", "late_rate"]
+    plants = [query([["north", 5200, 0.31], ["south", 1900, 0.12], ["east", 3683, 0.74]], columns=columns)]
+    assert unverified_numbers("Most of north's repairs were late.", plants) == ["Most"]
+    assert unverified_numbers("Most of east's repairs were late.", plants) == []
+    assert unverified_numbers("Most of south's repairs were on time.", plants) == []
+    assert unverified_numbers("Most of east's repairs were on time.", plants) == ["Most"]
+    assert unverified_numbers("Most repairs were at north.", plants) == []
+    # The things a share is of are not its side: "most reopens", "most late repairs".
+    ages = [query([["0 to 7 days", 370], ["8 to 30 days", 471], ["over 30 days", 159]], columns=["age", "reopens"])]
+    assert unverified_numbers("Most reopens came 8 to 30 days after the repair.", ages) == []
+    assert unverified_numbers("Most late repairs were at east.", plants) == []
+    # Nor does another result: the sentence is about the column named for its side.
+    other = query([[9000, 540]], sql="SELECT COUNT(*), SUM(returned) FROM widget", columns=["widgets", "returned_widgets"], result_id="r2")
+    assert unverified_numbers("Most of them were late.", [*late, other]) == ["Most"]
+    assert unverified_numbers("Most of them were on time.", [*late, other]) == []
+    # A column whose name says no side leaves both, as before.
+    plain = [query([[0.25]], sql="SELECT AVG(flag) FROM widget", columns=["share"])]
+    assert unverified_numbers("Three quarters of the widgets were late.", plain) == []
+    # In another language the side is not read.
+    assert unverified_numbers("Die meisten Widgets kamen pünktlich, drei Viertel.", late) == []
+
+
 def test_words_that_only_look_like_one_in_four_or_most_are_not_one():
     plants = [query([["north", 987], ["south", 800], ["east", 1900], ["west", 50]], columns=["plant", "widgets"])]
     for text in (

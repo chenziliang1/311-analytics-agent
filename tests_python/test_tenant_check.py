@@ -48,6 +48,8 @@ def fetches(monkeypatch):
         calls.append((role, restore_role))
         engines.append(engine)
         answer = on.get(engine, seen)[role]
+        if isinstance(answer, QueryRows):
+            return answer
         if isinstance(answer, str):
             return QueryRows([], [], False, error=answer)
         tenants, in_requests = answer if isinstance(answer, tuple) else (answer, answer)
@@ -70,12 +72,17 @@ def test_a_role_scoped_to_some_tenants_is_ok_and_the_connection_is_restored(fetc
     assert fetches.calls == [(None, None), ("SHOP_PLANT_NORTH", "SHOP_RO")]
 
 
-def test_a_role_the_service_user_cannot_take_is_a_problem_with_the_message(fetches):
-    fetches.seen["SHOP_ADMIN"] = "Requested role 'SHOP_ADMIN' is not assigned to the executing user"
+def test_a_role_the_service_user_cannot_take_is_a_problem_with_the_databases_code(fetches):
+    from agent_app.sql_utils import QueryRows
+
+    said = "Requested role 'SHOP_ADMIN' is not assigned to the executing user"
+    fetches.seen["SHOP_ADMIN"] = QueryRows([], [], False, error=said, code="003013")
     report = check_tenant_roles(None, TenantAccess(internal_role="SHOP_RO", user_roles={"ada": "SHOP_ADMIN"}))
     assert not report.ok and outcomes(report) == {"SHOP_ADMIN": (CANNOT_TAKE, None, True)}
-    assert "not assigned" in report.checks[0].error
-    assert "not assigned" in render(report, "SHOP_RO")
+    assert report.checks[0].error == "query failed, 003013"
+    # The report is a CI run's log, which anyone may read: not the database's sentence.
+    assert "cannot be taken: query failed, 003013" in render(report, "SHOP_RO")
+    assert "not assigned" not in render(report, "SHOP_RO")
 
 
 def test_a_role_the_policy_maps_to_no_tenant_is_a_problem(fetches):
@@ -184,9 +191,13 @@ def test_the_roles_in_a_role_table_are_checked_too(fetches):
 
 
 def test_a_failed_service_count_fails_the_check_without_asking_any_role(fetches):
-    fetches.seen[None] = "warehouse suspended"
+    from agent_app.sql_utils import QueryRows
+
+    said = "Warehouse 'SHOP_WH' cannot be resumed because resource monitor 'SHOP_CAP' has exceeded its quota."
+    fetches.seen[None] = QueryRows([], [], False, error=said, unavailable=True, code="090073")
     report = check_tenant_roles(None, TenantAccess(internal_role="SHOP_RO", user_roles={"ada": "SHOP_PLANT_NORTH"}))
-    assert not report.ok and report.checks == [] and "warehouse suspended" in report.error
+    assert not report.ok and report.checks == []
+    assert report.error == "the service role's own count failed: warehouse unavailable, 090073"
     assert fetches.calls == [(None, None)]
 
 
@@ -207,10 +218,11 @@ def test_scoping_off_on_a_connection_that_sees_no_tenant_is_a_failure(fetches, s
     assert (SEES_NO_TENANT in render(report, "SHOP_LOGIN")) is not ok
 
 
-def test_scoping_off_and_a_count_that_failed_is_a_failure_with_the_message(fetches):
+def test_scoping_off_and_a_count_that_failed_is_a_failure_that_says_what_failed(fetches):
     fetches.seen[None] = "warehouse is suspended"
     report = check_tenant_roles(None, TenantAccess(internal_role="SHOP_RO", unscoped=True))
-    assert not report.ok and "the connection's own count failed: warehouse is suspended" in render(report)
+    assert not report.ok and "the connection's own count failed: query failed" in render(report)
+    assert "suspended" not in render(report)
 
 
 def test_scoping_off_with_no_role_in_the_connection_asks_nothing(fetches):
@@ -316,7 +328,7 @@ class TestAnalystConnection:
     def test_an_analysts_connection_that_fails_is_the_checks_failure(self, fetches):
         fetches.on["analysts"] = {None: "JWT token is invalid"}
         report = check_tenant_roles("login", TenantAccess(**self.ACCESS), "analysts")
-        assert not report.ok and "own count failed: JWT token is invalid" in report.error
+        assert not report.ok and report.error.endswith("own count failed: query failed")
         assert fetches.engines == ["analysts"]
 
     def test_one_connection_for_both_tries_nothing_and_says_nothing_about_it(self, fetches):
