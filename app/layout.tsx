@@ -1,6 +1,6 @@
 import type React from "react"
 import type { Metadata, Viewport } from "next"
-import { Overpass, Overpass_Mono, Public_Sans } from "next/font/google"
+import localFont from "next/font/local"
 import { generateSEOMetadata } from "@/lib/seo/generateMetadata"
 import { loadSite } from "@/lib/site/load"
 import "./globals.css"
@@ -9,20 +9,28 @@ import "./globals.css"
 // American road signs; Public Sans is the US government's own interface face.
 // Why a 311 tool dresses as street signage is written up at the top of
 // `tailwind.config.ts`.
-const display = Overpass({
-  subsets: ["latin"],
+//
+// The files are in `app/fonts`, each beside its licence (SIL Open Font
+// License 1.1): the variable latin cuts, from the @fontsource-variable
+// packages, 5.3.0. `next/font/google` fetched them from Google on every
+// build, and a build failed whenever that fetch did.
+const display = localFont({
+  src: "./fonts/overpass-latin.woff2",
   variable: "--font-display",
-  weight: ["600", "700", "800", "900"],
+  weight: "100 900",
+  display: "swap",
 })
-const body = Public_Sans({
-  subsets: ["latin"],
+const body = localFont({
+  src: "./fonts/public-sans-latin.woff2",
   variable: "--font-body",
-  weight: ["400", "500", "600", "700"],
+  weight: "100 900",
+  display: "swap",
 })
-const mono = Overpass_Mono({
-  subsets: ["latin"],
+const mono = localFont({
+  src: "./fonts/overpass-mono-latin.woff2",
   variable: "--font-mono",
-  weight: ["400", "600"],
+  weight: "300 700",
+  display: "swap",
 })
 
 const { seo } = loadSite()
