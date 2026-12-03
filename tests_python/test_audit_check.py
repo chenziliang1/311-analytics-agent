@@ -310,7 +310,7 @@ def test_an_accepted_insert_leaves_no_row():
         conn.exec_driver_sql("ATTACH DATABASE ':memory:' AS CITYPULSE_AUDIT")
         conn.exec_driver_sql(
             "CREATE TABLE CITYPULSE_AUDIT.QUERY_LOG (log_id, session_id, user_id, asked_at, "
-            "nl_query, generated_sql, row_count, tool_name, status, latency_ms)"
+            "nl_query, generated_sql, row_count, tool_name, status, latency_ms, query_role)"
         )
     statement, row = _probe_rows()["QUERY_LOG"]
     assert _attempt(engine, statement, row) is None

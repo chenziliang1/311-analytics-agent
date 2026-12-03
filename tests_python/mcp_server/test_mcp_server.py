@@ -452,17 +452,23 @@ def test_warehouse_audit_log_inserts_counts_not_values(tmp_path):
         conn.exec_driver_sql("ATTACH DATABASE ':memory:' AS CITYPULSE_AUDIT")
         conn.exec_driver_sql(
             "CREATE TABLE CITYPULSE_AUDIT.QUERY_LOG (log_id, session_id, user_id, asked_at, "
-            "nl_query, generated_sql, row_count, tool_name, status, latency_ms)"
+            "nl_query, generated_sql, row_count, tool_name, status, latency_ms, query_role)"
         )
     write = warehouse_audit_log(engine)
     write({"user_id": "octocat", "session_id": "chat-9", "user_role": "internal_analyst",
-           "intent": "how many widgets", "sql": "SELECT 1",
+           "query_role": "SHOP_PLANT_NORTH", "intent": "how many widgets", "sql": "SELECT 1",
            "row_count": 3, "status": "ok", "seconds": 1.25}).result(timeout=5)
+    # A query that ran as the connection's own role says so with no role.
+    write({"user_id": "hubot", "query_role": None, "intent": "how many parts", "status": "blocked"}).result(timeout=5)
     with engine.connect() as conn:
-        row = conn.exec_driver_sql(
-            "SELECT user_id, session_id, nl_query, row_count, status, latency_ms FROM CITYPULSE_AUDIT.QUERY_LOG"
-        ).one()
-    assert tuple(row) == ("octocat", "chat-9", "how many widgets", 3, "ok", 1250)
+        rows = conn.exec_driver_sql(
+            "SELECT user_id, session_id, nl_query, row_count, status, latency_ms, query_role "
+            "FROM CITYPULSE_AUDIT.QUERY_LOG ORDER BY asked_at"
+        ).all()
+    assert [tuple(row) for row in rows] == [
+        ("octocat", "chat-9", "how many widgets", 3, "ok", 1250, "SHOP_PLANT_NORTH"),
+        ("hubot", "unknown", "how many parts", 0, "blocked", 0, None),
+    ]
 
 
 def test_client_disconnect_errors_are_dropped_and_others_kept():
