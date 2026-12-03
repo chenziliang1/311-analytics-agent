@@ -23,7 +23,10 @@ as one in digits is, and one grouped the German or French way ("2.843",
 Two kinds of sentence without a wrong number in them are caught as well: a
 returned value put as more or less than it is ("more than 2,843" of a query
 that returned 2,843), and a share or a multiple said in words that no two
-returned values bear out ("nearly half", "twice as many").
+returned values bear out ("nearly half", "twice as many", "one in four",
+"most", "the majority"; "die Hälfte", "le double", "uno de cada cuatro",
+"约占一半"). Of a result with several rows, a sentence that names a row is
+held to that row and to the columns it has.
 
 What happens next is the deployment's choice (``UNVERIFIED_NUMBERS``):
 
@@ -37,17 +40,19 @@ Either way the turn's metrics count it, so a rise shows on the dashboard.
 
 What this does not do: check that the arithmetic was the right arithmetic, or
 that the words around a number are true beyond those two cases. A wrong label
-on a right number passes; that is the judge's to catch, in the eval. Nor can
-it tell a number the user stated and the answer repeats as a finding from one
-the answer repeats to correct: both are the user's number, so both pass, and
-the rule against the first is the prompt's.
+on a right number passes, and so does the wrong side of a share ("most were
+late" of a late rate of 25%: the 75% that were not is one step away); that is
+the judge's to catch, in the eval. Nor can it tell a number the user stated
+and the answer repeats as a finding from one the answer repeats to correct:
+both are the user's number, so both pass, and the rule against the first is
+the prompt's.
 """
 
 import json
 import re
 import typing as T
 
-from .eval.grounding import is_misstated, is_worded, misstated_values, stated_numbers, unsupported_numbers
+from .eval.grounding import Table, is_misstated, is_worded, misstated_values, stated_numbers, unsupported_numbers
 
 WARN = "warn"
 BLOCK = "block"
@@ -124,10 +129,12 @@ def result_totals(output: dict) -> list[float]:
 
 
 #: What a column is named for when its values are settings and not
-#: measurements: "target_business_days", "sla_days", "threshold".
+#: measurements: "target_business_days", "sla_days", "threshold",
+#: "due_in_days", "expected_hours".
 _SETTING = frozenset(
     "target targets threshold thresholds limit limits goal goals cutoff allowed allowance quota benchmark budget "
-    "escalation sla policy".split()
+    "escalation sla policy cap ceiling floor deadline due expected standard required requirement objective "
+    "tolerance window grace commitment promised promise".split()
 )
 #: And what makes such a column a measurement after all: "pct_within_target",
 #: "sla_breach_rate", "avg_target_days".
@@ -145,13 +152,25 @@ def result_parameters(output: dict) -> list[float]:
     something that is not so (``grounding.misstated_values``). A threshold
     written into the SQL needs none of this: the SQL is text the agent was
     handed.
+
+    A column whose name says neither ("business_days") is a setting when it
+    holds one value on every row of several: a measurement varies from one
+    group to the next, and what was joined in to compare them with does not.
     """
     out: dict[float, None] = {}
     rows = [list(row) for row in output.get("rows") or []]
-    for i, column in enumerate(output.get("columns") or []):
+    columns = list(output.get("columns") or [])
+    cells = [[_number(row[i]) if i < len(row) else None for row in rows] for i in range(len(columns))]
+    # One value on every row, beside a column of numbers that differ: where
+    # every number is the same there is no telling which was the measurement.
+    same = [len(column) >= 2 and column[0] is not None and len(set(column)) == 1 for column in cells]
+    differ = [len({n for n in column if n is not None}) > 1 for column in cells]
+    for i, column in enumerate(columns):
         words = set(re.findall(r"[a-z]+", str(column).lower().replace("cut_off", "cutoff")))
-        if words & _SETTING and not words & _MEASURED:
-            out.update((n, None) for n in (_number(row[i]) for row in rows if i < len(row)) if n is not None)
+        if words & _MEASURED:
+            continue
+        if words & _SETTING or (same[i] and any(differ)):
+            out.update((n, None) for n in cells[i] if n is not None)
     return list(out)
 
 
@@ -221,20 +240,26 @@ def unverified_numbers(
     row_counts: list[int] = []
     # A setting an earlier turn's query returned came back with what that turn stated.
     settings: list[float] = list(earlier_stated)
+    # This turn's results as they were returned: where a share said in words
+    # is looked for depends on which row and column a value is in.
+    tables: list[Table] = []
     for name, output in results:
         if name not in _TOOLS_WITH_ROWS:
             continue
-        for row in output.get("rows") or []:
+        rows = [list(row) for row in output.get("rows") or []]
+        for row in rows:
             cells.extend(row)
-        if _number(output.get("row_count")) is not None:
-            row_counts.append(int(output["row_count"]))
+        row_count = int(output["row_count"]) if _number(output.get("row_count")) is not None else None
+        if row_count is not None:
+            row_counts.append(row_count)
+        tables.append(Table(list(output.get("columns") or []), rows, row_count))
         totals += result_totals(output)
         settings += result_parameters(output)
     values = [*cells, *row_counts]
     question, handed, told = "\n".join(conversation), "\n".join(_handed(results)), instruction_parameters(instructions)
     flagged = unsupported_numbers(
         answer, values, question, totals=totals, handed=handed, stated=earlier_stated, instructions=told,
-        row_counts=row_counts,
+        row_counts=row_counts, tables=tables,
     )
     flagged += misstated_values(
         answer, values, question, "\n".join([handed, told]), parameters=settings, cells=cells
@@ -281,8 +306,9 @@ def correction(numbers: T.Sequence[str]) -> str:
         "Write the answer to the user's question again, complete, as if for the first time. For each number that "
         "is in no result, either run a query that returns it (the warehouse computes totals, shares, averages and "
         "differences exactly) or leave it out. The same goes for a share or a multiple said in words (half, a "
-        "third, twice, double): say it only of a share or a ratio a query returned, or of two returned values that "
-        "stand in it. A value a query did return is written as it was returned, never as "
+        "third, twice, double, one in four, most, the majority, in any language): say it only of a share or a "
+        "ratio a query returned, or of two returned values that stand in it, and of the row it is true of. "
+        "A value a query did return is written as it was returned, never as "
         "more than, less than or nearly that value. Keep the [RESULT:...] lines, chart blocks and [KB:...] citations "
         "that still apply. Do not mention this check or the earlier message."
     )

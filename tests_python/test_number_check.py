@@ -384,6 +384,176 @@ def test_words_that_only_look_like_a_share_or_a_multiple_are_not_one():
         assert unverified_numbers(text, results) == [], text
 
 
+def test_a_share_of_a_result_with_several_rows_is_said_of_the_row_it_is_true_of():
+    """
+    With four rows some share of the rows is always there (a quarter, half,
+    three quarters), and that used to bear out any share at all. A sentence
+    that names a row is held to that row.
+    """
+    columns = ["plant", "widgets"]
+    plants = [query([["north", 987], ["south", 800], ["east", 1900], ["west", 50]], columns=columns)]
+    assert unverified_numbers("North made about half of all widgets.", plants) == ["about half"]
+    assert unverified_numbers("East made about half of all widgets.", plants) == []
+    assert unverified_numbers("North made about a quarter of the widgets.", plants) == []
+    assert unverified_numbers("North made a third of the widgets.", plants) == ["a third"]
+    # One named row against another, and never against whichever row fits.
+    assert unverified_numbers("North made twice as many as south.", plants) == ["twice"]
+    assert unverified_numbers("East made nearly twice as many as north.", plants) == []
+    # The named rows together.
+    assert unverified_numbers("North and east together made more than three quarters of all widgets.", plants) == []
+    together = "North and south together made more than three quarters of all widgets."
+    assert unverified_numbers(together, plants) == ["more than three quarters"]
+    # No row named: a share of the rows is what is meant, as before.
+    assert unverified_numbers("Half of the plants made fewer widgets than north.", plants) == []
+    # A row that is the total of the others is the whole, not one more part.
+    rollup = [query([["north", 500], ["south", 300], ["east", 200], [None, 1000]], columns=columns)]
+    assert unverified_numbers("North made half of all widgets.", rollup) == []
+    assert unverified_numbers("South made half of all widgets.", rollup) == ["half"]
+    # Without column names the rows are still rows.
+    assert unverified_numbers("North made about half of all widgets.", [query([["north", 987], ["south", 800], ["east", 1900], ["west", 50]])]) == ["about half"]
+
+
+def test_one_in_four_most_and_the_majority_are_shares():
+    late = [query([[0.25]], sql="SELECT AVG(late) FROM widget", columns=["late_share"])]
+    assert unverified_numbers("One in four widgets shipped late.", late) == []
+    assert unverified_numbers("One in three widgets shipped late.", late) == ["One in three"]
+    assert unverified_numbers("Roughly two out of five shipped late.", late) == ["Roughly two out of five"]
+    assert unverified_numbers("About 3 of every 10 shipped late.", late) == []
+    # What is left of a returned rate is one step of arithmetic on it, as "75%" is.
+    assert unverified_numbers("About 3 of every 4 shipped on time; most were not late.", late) == []
+    # "Most" is said of the largest group; "the majority" is more than half.
+    columns = ["age", "returns"]
+    ages = [query([["0 to 1 day", 120], ["2 to 7 days", 250], ["8 to 30 days", 471], ["over 30 days", 159]], columns=columns)]
+    assert unverified_numbers("Most returns came 8 to 30 days after the sale.", ages) == []
+    assert unverified_numbers("Most returns came 2 to 7 days after the sale.", ages) == ["Most"]
+    assert unverified_numbers("The majority of returns came 8 to 30 days after the sale.", ages) == ["majority"]
+    assert unverified_numbers("Only a minority of returns came 8 to 30 days after the sale.", ages) == []
+    # The user's own word is theirs, and with no data it is a way of talking.
+    assert unverified_numbers("No: most are on time.", late, ["Are most widgets late?"]) == []
+    assert unverified_numbers("Most questions about widgets I can answer.", []) == []
+
+
+def test_words_that_only_look_like_one_in_four_or_most_are_not_one():
+    plants = [query([["north", 987], ["south", 800], ["east", 1900], ["west", 50]], columns=["plant", "widgets"])]
+    for text in (
+        "East made the most widgets.",
+        "The most common defect is a scratch, and the second most common a dent.",
+        "At most 987 were made at north.",
+        "Most recently, north made 987.",
+        "Most of the time the south line is idle.",
+        "Most notably, east made 1,900.",
+        "Inspectors rated the line 4 out of 5.",
+        "It scored four out of five stars.",
+        "The top 3 in 10 days were all at east.",
+        "the majority-owned plant",
+    ):
+        assert unverified_numbers(text, plants) == [], text
+
+
+@pytest.mark.parametrize("fits, does_not, written", [
+    # German
+    ("Etwa ein Viertel der Widgets war verspätet.", "Etwa die Hälfte der Widgets war verspätet.", "Etwa die Hälfte"),
+    ("Jedes vierte Widget war verspätet.", "Jedes dritte Widget war verspätet.", "Jedes dritte"),
+    ("Weniger als ein Drittel der Widgets war verspätet.", "Fast ein Drittel der Widgets war verspätet.", "Fast ein Drittel"),
+    # French
+    ("Environ un quart des widgets sont en retard.", "Environ la moitié des widgets sont en retard.", "Environ la moitié"),
+    ("Un widget sur quatre est en retard.", "Un widget sur trois est en retard.", "Un widget sur trois"),
+    # Spanish
+    ("Cerca de una cuarta parte llegó tarde.", "Cerca de la mitad llegó tarde.", "Cerca de la mitad"),
+    ("Uno de cada cuatro llegó tarde.", "Uno de cada tres llegó tarde.", "Uno de cada tres"),
+    # Chinese
+    ("约四分之一的订单逾期。", "约占一半的订单逾期。", "约占一半"),
+    ("不到三成的订单逾期。", "约四成的订单逾期。", "约四成"),
+    ("每四个订单中就有一个逾期。", "将近一半的订单逾期。", "将近一半"),
+])
+def test_a_share_said_in_words_in_another_language(fits, does_not, written):
+    """The notice of a withheld answer is written in five languages; so is what gets one withheld."""
+    late = [query([[2843, 711, 0.25]], sql="SELECT COUNT(*), SUM(late), AVG(late) FROM widget", columns=["widgets", "late", "late_share"])]
+    assert unverified_numbers(fits, late) == []
+    assert unverified_numbers(does_not, late) == [written]
+
+
+@pytest.mark.parametrize("fits, does_not, written", [
+    ("Nord hat mehr als doppelt so viele wie Süd.", "Nord hat dreimal so viele wie Süd.", "dreimal so"),
+    ("Die Produktion hat sich mehr als verdoppelt.", "Die Produktion hat sich verdreifacht.", "verdreifacht"),
+    ("Nord a plus du double de Sud.", "Nord a le triple de Sud.", "le triple"),
+    ("La producción se duplicó con creces.", "La producción se triplicó.", "triplicó"),
+    ("北厂的产量是南厂的两倍多。", "北厂的产量是南厂的三倍。", "三倍"),
+    ("产量翻了一番还多。", "产量是原来的四倍。", "四倍"),
+])
+def test_a_multiple_said_in_words_in_another_language(fits, does_not, written):
+    plants = [query([["Nord", 1000], ["Sud", 480]], columns=["plant", "widgets"])]
+    assert unverified_numbers(fits, plants) == []
+    assert unverified_numbers(does_not, plants) == [written]
+
+
+def test_the_majority_in_another_language_is_held_to_the_row_it_names():
+    columns = ["defect", "widgets"]
+    defects = [query([["scratch", 300], ["dent", 250], ["stain", 200], ["crack", 150], ["other", 100]], columns=columns)]
+    for text, written in (
+        ("Die Mehrheit der Widgets hat einen dent.", "Mehrheit"),
+        ("La majorité des widgets ont un dent.", "majorité"),
+        ("La gran mayoría de los widgets tiene un dent.", "gran mayoría"),
+        ("一半以上的小部件有 dent。", "一半以上"),
+        ("绝大多数小部件有 dent。", "绝大多数"),
+    ):
+        assert unverified_numbers(text, defects) == [written], text
+    # The loose word for it is said of the largest group, as "most" is.
+    for text in (
+        "La plupart des widgets ont un scratch.",
+        "La mayoría de los widgets tiene un scratch.",
+        "大多数小部件有 scratch。",
+    ):
+        assert unverified_numbers(text, defects) == [], text
+    assert unverified_numbers("La plupart des widgets ont un dent.", defects) == ["plupart"]
+
+
+def test_words_in_another_language_that_only_look_like_a_share_or_a_multiple():
+    late = [query([[2843, 711]], sql="SELECT COUNT(*), SUM(late) FROM widget", columns=["widgets", "late"])]
+    for text in (
+        "In der ersten Jahreshälfte waren es 2.843.",
+        "Il y a 711 widgets en double.",
+        "Hay un registro duplicado entre los 2.843.",
+        "这里有很多数据，共 2,843 条。",
+        "最近共有 2,843 个订单。",
+        "La producción no se duplicó.",
+        "Die Produktion hat sich nicht verdoppelt.",
+        "产量没有翻倍。",
+    ):
+        assert unverified_numbers(text, late) == [], text
+
+
+def test_a_ratio_a_query_returned_as_a_whole_number():
+    """A count of 2 is two of something; a division that came to 2.0 is "double"."""
+    divided = "SELECT this_year / last_year FROM output"
+    assert unverified_numbers("About double.", [query([[2.0]], sql=divided, columns=["x"])]) == []
+    # The warehouse may round it to a whole number: then its column says what it is.
+    assert unverified_numbers("About double.", [query([[2]], sql=divided, columns=["ratio_to_last_year"])]) == []
+    assert unverified_numbers("Output tripled.", [query([[3]], sql=divided, columns=["growth_multiple"])]) == []
+    assert unverified_numbers("About double.", [query([[2]], sql=divided, columns=["plants"])]) == ["About double"]
+    assert unverified_numbers("About double.", [query([["plants", 2]])]) == ["About double"]
+
+
+def test_a_setting_under_a_name_that_does_not_say_so():
+    """The same 45 on every row is the target each row was measured against, whatever its column is called."""
+    columns = ["defect", "widgets", "business_days"]
+    each = [query([["scratch", 2843, 45], ["dent", 150, 45]], sql="SELECT * FROM by_defect", columns=columns)]
+    assert result_parameters(each[0][1]) == [45.0]
+    assert unverified_numbers("Widgets open more than 45 days count as late.", each) == []
+    # One row says nothing about what stays the same; the sentence may.
+    one = [query([["scratch", 2843, 45]], sql="SELECT * FROM by_defect", columns=["defect", "widgets", "d"])]
+    assert result_parameters(one[0][1]) == []
+    assert unverified_numbers("Anything over the 45-day target counts as late.", one) == []
+    assert unverified_numbers("More than 45 days is the threshold for late.", one) == []
+    assert unverified_numbers("Scratches took more than 45 days on average.", one) == ["more than 45"]
+    # A measurement that happens to repeat is still a measurement.
+    same = [query([["scratch", 45], ["dent", 45]], sql="SELECT * FROM by_defect", columns=["defect", "late_orders"])]
+    assert result_parameters(same[0][1]) == []
+    # More names that say so.
+    named = [query([["scratch", 2843, 45]], sql="SELECT * FROM by_defect", columns=["defect", "widgets", "deadline_days"])]
+    assert result_parameters(named[0][1]) == [45.0]
+
+
 def test_the_agents_own_instructions_are_not_data():
     assert unverified_numbers("I answer questions about 311 requests.", []) == ["311"]
     assert unverified_numbers("I answer questions about 311 requests.", [], instructions="You analyse 311 data.") == []

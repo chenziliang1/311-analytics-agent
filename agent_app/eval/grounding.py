@@ -15,6 +15,9 @@ Two kinds of sentence without a wrong number in them are reported too. A
 returned value put as more or less than it is: "more than 2,843" of a query
 that returned 2,843. And a share or a multiple said in words that no two
 returned values bear out: "nearly half are still open" of 150 in 2,843.
+Those words are read in English, German, French, Spanish and Chinese, and
+where the results are given as tables (:class:`Table`) a sentence that names
+a row is held to that row: some share of four rows is always a half.
 
 What this cannot tell is whether the arithmetic was the right arithmetic, or
 whether a sentence miscounts the rows ("three of them are in Quebec"). So in
@@ -24,6 +27,8 @@ app it decides whether an answer is shown as written (``number_check``).
 
 import bisect
 import dataclasses
+import decimal
+import itertools
 import math
 import re
 import typing as T
@@ -51,6 +56,9 @@ _FENCED_SQL = re.compile(r"```sql.*?```", re.S | re.I)
 #: Where one sentence ends and the next begins, with any emphasis that closes
 #: around it. "30.5" ends nothing.
 _SENTENCE_END = re.compile(r"(?<=[.!?])[*_\"')]*\s+|\n")
+#: The same for reading what a sentence claims in words, where a Chinese
+#: full stop ends one too.
+_CLAIM_SENTENCE_END = re.compile(r"(?<=[.!?])[*_\"')]*\s+|\n|(?<=[。！？])")
 #: How a question put to the user starts, after any list marker or emphasis.
 _QUESTION_START = re.compile(
     r"[\s>*_#-]*(?:\d+[.)]\s+)?[*_]*(?:do|does|did|would|should|shall|could|can|is|are|was|were|which|what|when|"
@@ -444,6 +452,11 @@ _WORDED = re.compile(
     r"|(?P<quadruple>quadrupl(?:e|es|ed|ing))(?![\w-])"
     rf"|(?P<fold>{_COUNT_WORD}|(?<![\d.,])\d{{1,2}})[\s-]?fold\b"
     rf"|(?P<times>{_COUNT_WORD}|(?<![\d.,])\d{{1,2}})(?:\s+times|\s?[x×]){_COMPARED}"
+    rf"|(?P<in_n>one|{_COUNT_WORD}|(?<![\d.,])\d{{1,2}})\s+(?P<in_how>in|out\s+of|(?:in|of|out\s+of)\s+every)\s+"
+    rf"(?P<in_m>{_COUNT_WORD}|\d{{1,2}})(?![\w-]|[.,]?\d|\s?%)"
+    r"|(?P<majority>majority)(?![\w-])"
+    r"|(?P<minority>minority)(?![\w-])"
+    r"|(?P<most>most)(?![\w-])"
     r")",
     re.I,
 )
@@ -458,6 +471,40 @@ _NOT_A_SHARE_BEFORE = re.compile(
 #: Or a measure: "half an hour", "half a million".
 _NOT_A_SHARE_AFTER = re.compile(r"\s+(?:an?|past)\b", re.I)
 _OF = re.compile(r"\s+of\b", re.I)
+#: "half" that is one value against another and no part of a whole: "half as
+#: many", "half of what it was", "half of north's", "half the citywide rate".
+_HALF_OF_ANOTHER = re.compile(
+    r"\s+(?:as\s+(?:many|much|often|long|likely|high|large|big|fast|frequent)\b|of\s+what\b|(?:of\s+)?that\s+of\b"
+    r"|of\s+[\w-]+['’]s?(?!\w)"
+    r"|(?:of\s+)?the\s+(?:[\w-]+\s+){0,2}?(?:figure|level|rate|average|median|volume)\b)",
+    re.I,
+)
+#: "Four out of five stars" is a score.
+_A_RATING = re.compile(r"\s+(?:stars?|points?)\b", re.I)
+#: French for a duplicate ("en double"), where English reads a multiple.
+_NOT_A_MULTIPLE_BEFORE = re.compile(r"\ben\s+$", re.I)
+#: "most" that ranks and counts nothing: "the most requests", "at most".
+_NOT_A_QUANTITY_BEFORE = re.compile(
+    r"\b(?:the|at|a|an|its|their|his|her|our|your|my|whose|second|third|next|very|mak(?:e|es|ing)|made)\s+$", re.I
+)
+#: "most of the time", "most of the way": no share of the data.
+_MOST_OF_A_WHILE = re.compile(r"\s+of\s+(?:(?:the|that|this|last|each)\s+)?(?:time|way|year|day|week|month|night|period)\b", re.I)
+#: Where a bare "most" counts ("Most reopens happened ...", "..., and most
+#: complaints were letters"): at the start of a clause. After a verb it is
+#: "the most" more often than not.
+_CLAUSE_START = re.compile(
+    r"(?:^|[.,;:(–—]|\b(?:and|but|while|whereas|where|that|because|since|as|so|although|though|with|in|for|of|by|from|"
+    r"across|among|when|if|yet|or))[\s*_>#\"'“-]*$",
+    re.I,
+)
+#: And what follows it there is the thing counted, not a quality: "most
+#: requests", never "most recent", "most notably", "most affected".
+_MOST_COUNTED = re.compile(
+    r"\s+(?!(?:common|recent|likely|often|popular|open|active|busy|new|old|high|low|late|early|severe|notable|part|"
+    r"of|to|in|is|was|has)\b)"
+    r"(?![\w'’-]*(?:ly|ed|ing|ous|ive|ful|ent|ant|al|ic|able|ible)\b)[a-z]",
+    re.I,
+)
 #: "a quarter of 2026" is three months, and "a quarter of a million" is a number.
 _OF_A_PERIOD = re.compile(
     r"\s+of\s+(?:(?:(?:the|a|this|last|that|each|next)\s+)?(?:(?:fiscal|calendar)\s+)?(?:year|fy|19\d\d|20\d\d)"
@@ -486,6 +533,8 @@ _SAID = {
     "double": r"\b(?:twice|doubl(?:e|es|ed|ing))\b(?!\s+precision)",
     "triple": r"\b(?:tripl|trebl)(?:e|es|ed|ing)\b",
     "quadruple": r"\bquadrupl(?:e|es|ed|ing)\b",
+    "most": r"\bmost\b",
+    "majority": r"\b(?:major|minor)ity\b",
 }
 
 
@@ -505,6 +554,13 @@ class _Claim:
     #: Whether it is a part of a whole ("half of them"), which a total or a
     #: count of rows may be, or one value against another ("halved").
     of_whole: bool = True
+    #: "most": also said, loosely, of the largest group among several.
+    plurality: bool = False
+    #: "most", "the majority": a way of talking where there is no data
+    #: ("most questions I can answer"), a claim where there is.
+    quantifier: bool = False
+    #: Where it stands in the text it was read from.
+    span: tuple[int, int] = dataclasses.field(default=(0, 0), compare=False)
 
     def said_in(self, text: str) -> bool:
         """Whether ``text`` uses the word itself: "is it more than half?" makes "half" the user's."""
@@ -531,11 +587,38 @@ def _worded(text: str) -> T.Iterator[_Claim]:
     answer told that "2,800" was in no result may say "nearly three
     thousand" next, which is read as a number, or "more than half", which is
     read here. Left unread: a claim that is denied ("did not double"), a
-    half that is a period ("the first half of 2026"), and "N in M".
+    half that is a period ("the first half of 2026"), and a "most" that
+    ranks ("the most requests").
     """
     for match in _WORDED.finditer(text):
         kind, said, of_whole = "share", _SAID["half"], True
-        if match["part"]:
+        own_side, plurality, quantifier = "", False, False
+        if match["in_n"]:
+            n, m = (match[name].lower() for name in ("in_n", "in_m"))
+            # In digits only where the words say it is a share ("3 of
+            # every 10"): "3 in 10 days" is a count, "2 in 2026" a place and
+            # "4 out of 5" a rating as often as not.
+            if "every" not in match["in_how"].lower() and (n.isdigit() or m.isdigit()):
+                continue
+            if _A_RATING.match(text, match.end()):
+                continue
+            n, m = (float(_NUMERATORS[word]) if word in _NUMERATORS else float(word) for word in (n, m))
+            if not 1 <= n < m <= 31:
+                continue
+            value, said = n / m, r"\b" + r"\s+".join(map(re.escape, match.group(0).lower().split()))
+        elif match["majority"] or match["minority"]:
+            value, said, quantifier = 0.5, _SAID["majority"], True
+            own_side = "up" if match["majority"] else "down"
+        elif match["most"]:
+            if _NOT_A_QUANTITY_BEFORE.search(text, 0, match.start()):
+                continue
+            if _OF.match(text, match.end()):
+                if _MOST_OF_A_WHILE.match(text, match.end()):
+                    continue
+            elif not (_CLAUSE_START.search(text, 0, match.start()) and _MOST_COUNTED.match(text, match.end())):
+                continue
+            value, said, own_side, plurality, quantifier = 0.5, _SAID["most"], "up", True, True
+        elif match["part"]:
             n, part = _NUMERATORS[match["n"].lower()], match["part"].lower()
             # "two thirds were late" needs no "of"; "a third" and "a quarter" do,
             # or they are the third item and three months.
@@ -549,7 +632,7 @@ def _worded(text: str) -> T.Iterator[_Claim]:
         elif match["half"]:
             if _NOT_A_SHARE_BEFORE.search(text, 0, match.start()) or _NOT_A_SHARE_AFTER.match(text, match.end()):
                 continue
-            value = 0.5
+            value, of_whole = 0.5, not _HALF_OF_ANOTHER.match(text, match.end())
         elif match["even"]:
             value = 0.5
         elif match["halved"]:
@@ -562,7 +645,7 @@ def _worded(text: str) -> T.Iterator[_Claim]:
                 continue
             kind, said, of_whole = "multiple", r"\b" + r"\s*".join(map(re.escape, match.group(0).lower().split())), False
         else:
-            if _NOT_A_MULTIPLE_AFTER.match(text, match.end()):
+            if _NOT_A_MULTIPLE_AFTER.match(text, match.end()) or _NOT_A_MULTIPLE_BEFORE.search(text, 0, match.start()):
                 continue
             name = "double" if match["twice"] or match["double"] else match.lastgroup
             kind, value, said, of_whole = "multiple", {"double": 2.0, "triple": 3.0, "quadruple": 4.0}[name], _SAID[name], False
@@ -575,7 +658,671 @@ def _worded(text: str) -> T.Iterator[_Claim]:
             # "More than halved" is less than half of what it was, and
             # "nearly halved" a little more.
             direction = {"up": "down", "down": "up"}.get(direction, "")
-        yield _Claim(kind, value, direction, " ".join(text[start:match.end()].split()), said, of_whole)
+        if own_side:
+            # "The majority" is more than half whatever stands before it.
+            start, direction = match.start(), own_side
+        yield _Claim(
+            kind, value, direction, " ".join(text[start:match.end()].split()), said, of_whole,
+            plurality=plurality, quantifier=quantifier, span=(start, match.end()),
+        )
+
+
+@dataclasses.dataclass(frozen=True)
+class _Phrase:
+    """One way a language says a share or a multiple."""
+
+    #: "share" or "multiple", as in :class:`_Claim`.
+    kind: str = "share"
+    #: Its value, or None where the words give it: ``n`` over ``part`` ("zwei
+    #: Drittel"), ``n`` over ``m`` ("un sur quatre"), or ``n`` ("tres veces").
+    value: float | None = None
+    of_whole: bool = True
+    #: The side it is on by itself: "la majorité" is more than half.
+    direction: str = ""
+    #: "halbiert": "more than" in front of it means less.
+    flip: bool = False
+    plurality: bool = False
+    quantifier: bool = False
+    #: What has to follow one part for it to be a share: "ein Viertel der",
+    #: "un tiers des". "Ein Viertel" alone is a neighbourhood and "un tiers"
+    #: a third party.
+    one_needs: str = ""
+    #: What may not follow: "un quart d'heure".
+    never: str = ""
+
+
+@dataclasses.dataclass(frozen=True)
+class _Tongue:
+    """How one language other than English says shares and multiples in words."""
+
+    phrases: tuple[tuple[re.Pattern, _Phrase], ...]
+    numbers: dict[str, int]
+    parts: dict[str, int]
+    #: What stands right before a phrase and gives it a side (up, down, near, about).
+    qualifier: re.Pattern
+    #: What denies it from before: "hat sich nicht verdoppelt".
+    negated: re.Pattern
+    #: What stands right after it and gives it a side: "一半以上".
+    after: re.Pattern = re.compile(r"(?!)")
+
+
+def _tongue(phrases, numbers, parts, qualifier, negated, after=None, spaced=True) -> _Tongue:
+    # Words stand apart in four of the languages; in Chinese nothing does.
+    wrap = r"(?<![\w-])(?:{})(?![\w-])" if spaced else "(?:{})"
+    return _Tongue(
+        tuple((re.compile(wrap.format(pattern), re.I), phrase) for pattern, phrase in phrases),
+        numbers,
+        parts,
+        re.compile(rf"(?:{qualifier})\s*$", re.I),
+        re.compile(negated, re.I),
+        re.compile(after, re.I) if after else re.compile(r"(?!)"),
+    )
+
+
+_HALVED = _Phrase(value=0.5, of_whole=False, flip=True)
+_MAJORITY = _Phrase(value=0.5, direction="up", quantifier=True)
+#: A language's "most": said of more than half, and of the largest group.
+_MOST = _Phrase(value=0.5, direction="up", quantifier=True, plurality=True)
+_MINORITY = _Phrase(value=0.5, direction="down", quantifier=True)
+_GERMAN_COUNT = "zwei|drei|vier|fünf|sechs|sieben|acht|neun|zehn"
+_FRENCH_COUNT = "deux|trois|quatre|cinq|six|sept|huit|neuf|dix"
+_SPANISH_COUNT = "dos|tres|cuatro|cinco|seis|siete|ocho|nueve|diez"
+_CHINESE_COUNT = "两二三四五六七八九十"
+_SMALL_DIGITS = r"(?<![\d.,])\d{1,2}"
+_NO_MORE_DIGITS = r"(?![.,]?\d|\s?%)"
+
+#: "die Hälfte", "zwei Drittel", "doppelt so viele", "das Dreifache",
+#: "verdoppelt", "halbiert", "die Mehrheit", "einer von vier". Left alone:
+#: "die erste Hälfte", "zweimal" on its own (how often), and "die meisten",
+#: which is "the most" as often as it is "most".
+_GERMAN = _tongue(
+    [
+        (r"(?:die|der|eine|einer|zur)\s+hälfte", _Phrase(value=0.5)),
+        (r"halb\s+so", _Phrase(value=0.5, of_whole=False)),
+        (r"halbier(?:t|te|ten|en|ung)", _HALVED),
+        (
+            r"(?P<n>ein|zwei|drei|vier)\s?(?P<part>drittel|viertel|fünftel|zehntel)",
+            _Phrase(one_needs=r"\s+(?:der|des|aller|von|davon|dieser|unserer|ihrer|seiner)\b", never=r"\s+(?:nach|vor)\b"),
+        ),
+        (r"doppelt\s+so|(?:das|dem|des)\s+doppelten?|verdoppel\w*", _Phrase("multiple", 2.0, False)),
+        (r"verdreifach\w*", _Phrase("multiple", 3.0, False)),
+        (r"vervierfach\w*", _Phrase("multiple", 4.0, False)),
+        (
+            rf"(?P<n>{_GERMAN_COUNT}|{_SMALL_DIGITS})[\s-]?mal\s+(?:so|mehr|höher|größer|häufiger|länger|schneller)",
+            _Phrase("multiple", None, False),
+        ),
+        (rf"(?P<n>{_GERMAN_COUNT}|{_SMALL_DIGITS})[\s-]?fach(?:e[nrs]?)?", _Phrase("multiple", None, False)),
+        (r"mehrheit", _MAJORITY),
+        (r"mehrzahl|großteil", _MOST),
+        (r"minderheit", _MINORITY),
+        # The part in words: "2 von 10" is a place in a ranking as often as a share.
+        (rf"(?P<n>einer?|eine|zwei|drei)\s+von\s+(?P<m>{_GERMAN_COUNT}|\d{{1,2}}){_NO_MORE_DIGITS}", _Phrase()),
+        (r"jede[rs]?\s+(?P<part>zweite|dritte|vierte|fünfte|zehnte)", _Phrase()),
+    ],
+    numbers={"ein": 1, "eine": 1, "einer": 1, **{w: i for i, w in enumerate(_GERMAN_COUNT.split("|"), 2)}},
+    parts={
+        "drittel": 3, "viertel": 4, "fünftel": 5, "zehntel": 10,
+        "zweite": 2, "dritte": 3, "vierte": 4, "fünfte": 5, "zehnte": 10,
+    },
+    qualifier=(
+        r"\b(?P<up>mehr\s+als|über|mindestens|gut)|\b(?P<down>weniger\s+als|unter|höchstens|bis\s+zu)"
+        r"|\b(?P<near>fast|knapp|nahezu|beinahe|annähernd)|\b(?P<about>etwa|rund|ungefähr|circa|ca\.|genau)"
+    ),
+    negated=r"\b(?:nicht|kein\w*|nie|niemals|weder|ohne)\s+(?:[\w-]+\s+){0,2}$",
+)
+
+#: "la moitié", "deux tiers", "trois quarts", "le double", "doublé", "trois
+#: fois plus", "la majorité", "la plupart", "un sur quatre". Left alone: "la
+#: première moitié", "un quart d'heure".
+_FRENCH = _tongue(
+    [
+        (r"la\s+moitié", _Phrase(value=0.5)),
+        (r"de\s+moitié|moitié\s+moins|deux\s+fois\s+moins", _HALVED),
+        (
+            r"(?P<n>un|deux|trois|quatre)[\s-]+(?P<part>tiers|quarts?|cinquièmes?|dixièmes?)",
+            _Phrase(one_needs=r"\s+(?:de\b|des\b|du\b|d['’])", never=r"\s+d['’]heure"),
+        ),
+        (r"(?:le|du|au)\s+double|doubl(?:ée?s?|ent|er|ait|aient|ant)", _Phrase("multiple", 2.0, False)),
+        (r"(?:le|du|au)\s+triple|tripl(?:ée?s?|ent|er|ait|aient|ant)", _Phrase("multiple", 3.0, False)),
+        (r"(?:le|du|au)\s+quadruple|quadrupl(?:ée?s?|ent|er|ait|aient|ant)", _Phrase("multiple", 4.0, False)),
+        (
+            rf"(?P<n>{_FRENCH_COUNT}|{_SMALL_DIGITS})\s+fois\s+(?:plus|supérieure?s?|autant|le|la|les|celui|celle)",
+            _Phrase("multiple", None, False),
+        ),
+        (r"majorité", _MAJORITY),
+        (r"plupart|majeure\s+partie", _MOST),
+        (r"minorité", _MINORITY),
+        # The part in words: "4 sur 5" is a score as often as a share.
+        # "Une demande sur quatre" too, and never "un effet sur trois
+        # districts" or "une hausse sur deux ans", where "sur" is "on" and "over".
+        (
+            rf"(?P<n>une?|deux|trois)(?:\s+(?!sur\b)[\w'’-]+)?\s+sur\s+(?P<m>{_FRENCH_COUNT}|\d{{1,2}}){_NO_MORE_DIGITS}",
+            _Phrase(never=r"\s+(?!des\b|les\b|ces\b)[\w'’-]*[sx]\b"),
+        ),
+    ],
+    numbers={"un": 1, "une": 1, **{w: i for i, w in enumerate(_FRENCH_COUNT.split("|"), 2)}},
+    parts={"tiers": 3, "quart": 4, "quarts": 4, "cinquième": 5, "cinquièmes": 5, "dixième": 10, "dixièmes": 10},
+    qualifier=(
+        r"\b(?P<up>plus(?:\s+d[eu]\b|\s+d['’]|\s+que)?|au\s+moins)|\b(?P<down>moins(?:\s+d[eu]\b|\s+d['’]|\s+que)?|au\s+plus)"
+        r"|\b(?P<near>près\s+d[eu]\b|près\s+d['’]|presque|quasiment|pratiquement)"
+        r"|\b(?P<about>environ|à\s+peu\s+près|autour\s+d[eu]\b|exactement|approximativement)"
+    ),
+    negated=r"\b(?:pas|aucune?|jamais|sans|ni|guère)\s+(?:[\w'’-]+\s+){0,2}$",
+)
+
+#: "la mitad", "dos tercios", "tres cuartas partes", "el doble", "se
+#: duplicó", "tres veces más", "la mayoría", "uno de cada cuatro". Left
+#: alone: "la primera mitad", "un cuarto de hora".
+_SPANISH = _tongue(
+    [
+        (r"la\s+mitad", _Phrase(value=0.5)),
+        (
+            r"(?P<n>un|dos|tres|cuatro)\s+(?P<part>tercios?|cuartos?|quintos?|décimos?)",
+            _Phrase(one_needs=r"\s+del?\b", never=r"\s+de\s+hora"),
+        ),
+        (r"(?P<n>una|dos|tres|cuatro)\s+(?P<part>terceras?|cuartas?|quintas?|décimas?)\s+partes?", _Phrase()),
+        # "Un registro duplicado" is a duplicate; "se ha duplicado" has doubled.
+        (
+            r"(?:el|al|del)\s+doble|duplic(?:ó|aron|a|an|aba|aban|ar)|(?:ha|han|había|habían)\s+duplicado",
+            _Phrase("multiple", 2.0, False),
+        ),
+        (r"(?:el|al|del)\s+triple|triplic(?:ó|aron|a|an|ado|aba|aban|ar)", _Phrase("multiple", 3.0, False)),
+        (r"(?:el|al|del)\s+cuádruple|cuadruplic(?:ó|aron|a|an|ado|aba|aban|ar)", _Phrase("multiple", 4.0, False)),
+        (r"(?:a|en)\s+la\s+mitad", _HALVED),
+        (
+            rf"(?P<n>{_SPANISH_COUNT}|{_SMALL_DIGITS})\s+veces\s+(?:más|mayor(?:es)?|superior(?:es)?|el|la|lo|los|las)",
+            _Phrase("multiple", None, False),
+        ),
+        (r"(?:gran|inmensa|amplia|clara)\s+mayoría", _MAJORITY),
+        (r"mayoría|mayor\s+parte", _MOST),
+        (r"minoría", _MINORITY),
+        (rf"(?P<n>uno|una|dos|tres|\d)\s+de\s+cada\s+(?P<m>{_SPANISH_COUNT}|\d{{1,2}}){_NO_MORE_DIGITS}", _Phrase()),
+    ],
+    numbers={"un": 1, "una": 1, "uno": 1, **{w: i for i, w in enumerate(_SPANISH_COUNT.split("|"), 2)}},
+    parts={
+        stem + ending: size
+        for stem, size in (("terci", 3), ("tercer", 3), ("cuart", 4), ("quint", 5), ("décim", 10))
+        for ending in ("o", "os", "a", "as")
+    },
+    qualifier=(
+        r"\b(?P<up>más(?:\s+de|\s+que)?|al\s+menos|por\s+encima\s+de)|\b(?P<down>menos(?:\s+de|\s+que)?|como\s+máximo|hasta)"
+        r"|\b(?P<near>casi|cerca\s+de|prácticamente)"
+        r"|\b(?P<about>aproximadamente|alrededor\s+de|en\s+torno\s+a|exactamente)"
+    ),
+    negated=r"\b(?:no|ni|sin|nunca|jamás|tampoco)\s+(?:[\w-]+\s+){0,2}$",
+)
+
+#: "一半", "过半", "三分之一", "三成", "两倍", "翻倍", "翻了一番", "减半",
+#: "大多数", "每四个中有一个". "不到一半" is under half, and denies nothing.
+#: A decimal ("1.5倍") is a number already, and "百分之四十" is not read.
+_NOT_AFTER_A_NUMBER = r"(?<![一二两三四五六七八九十百千万点第\d.])"
+_CHINESE = _tongue(
+    [
+        (r"过半数?|超半数?", _Phrase(value=0.5, direction="up")),
+        (r"一半|半数|对半", _Phrase(value=0.5)),
+        (rf"{_NOT_AFTER_A_NUMBER}(?P<m>[{_CHINESE_COUNT}])分之(?P<n>[一{_CHINESE_COUNT}])", _Phrase()),
+        (rf"{_NOT_AFTER_A_NUMBER}(?P<n>[一{_CHINESE_COUNT}])(?P<part>成)(?![为功员立了])", _Phrase()),
+        (r"翻了?两番", _Phrase("multiple", 4.0, False)),
+        (r"翻了?一?番|翻倍|加倍|(?:增加|增长|上升|提高|多)了?一倍", _Phrase("multiple", 2.0, False)),
+        (rf"{_NOT_AFTER_A_NUMBER}(?P<n>[{_CHINESE_COUNT}]|\d{{1,2}})倍", _Phrase("multiple", None, False)),
+        (r"减半|腰斩|折半", _HALVED),
+        (r"绝大多数|绝大部分", _MAJORITY),
+        # "很多数据" is a lot of data, "大半年" most of a year.
+        (r"大多数|(?<![很许好太])多数(?!据)|大部分|大半(?![年天夜个])", _MOST),
+        (r"少数", _MINORITY),
+        (
+            rf"每(?P<m>[{_CHINESE_COUNT}]|\d{{1,2}})[^，。,.；;\d]{{0,8}}?[中里][^，。,.；;\d]{{0,3}}?有(?P<n>[一{_CHINESE_COUNT}]|\d)",
+            _Phrase(),
+        ),
+    ],
+    numbers={"一": 1, "两": 2, **{c: i for i, c in enumerate(_CHINESE_COUNT[1:], 2)}},
+    parts={"成": 10},
+    qualifier=(
+        r"(?P<up>超过|多于|高于|大于|至少|不少于|不低于|逾|超)|(?P<down>不到|少于|低于|不足|小于|至多|不超过|最多)"
+        r"|(?P<near>将近|接近|几乎|差不多|(?<!最)近)|(?P<about>大约|大概|约为|约占|约|正好|恰好|占)"
+    ),
+    negated=r"(?:没有|不是|并非|并未|未能|没能|不会|未|没)[^，。,.；;！？!?]{0,3}$",
+    after=r"(?P<up>以上|有余|多(?!数))|(?P<down>以下|以内)|(?P<about>左右|上下)",
+    spaced=False,
+)
+
+_TONGUES = (_GERMAN, _FRENCH, _SPANISH, _CHINESE)
+
+
+def _worded_elsewhere(text: str) -> T.Iterator[_Claim]:
+    """
+    What :func:`_worded` reads, in German, French, Spanish and Chinese: the
+    languages a withheld answer's notice is written in. An answer in one of
+    them says "die Hälfte" or "两倍" where an English one says "half" or
+    "twice", and states as much.
+    """
+    for tongue in _TONGUES:
+        for pattern, phrase in tongue.phrases:
+            for match in pattern.finditer(text):
+                claim = _phrase_claim(tongue, phrase, match, text)
+                if claim is not None:
+                    yield claim
+
+
+def _phrase_claim(tongue: _Tongue, phrase: _Phrase, match: re.Match, text: str) -> _Claim | None:
+    groups = match.groupdict()
+
+    def number(name: str) -> int | None:
+        word = (groups.get(name) or "").lower()
+        return int(word) if word.isdigit() else tongue.numbers.get(word)
+
+    n, m, part = number("n"), number("m"), tongue.parts.get((groups.get("part") or "").lower())
+    kind, value = phrase.kind, phrase.value
+    if value is None and part:
+        n = 1 if n is None else n
+        if not 1 <= n < part:
+            return None
+        value = n / part
+    elif value is None and m:
+        if n is None or not 1 <= n < m <= 31:
+            return None
+        value = n / m
+    elif value is None:
+        # Past 31 a number in digits is checked as a number already.
+        if n is None or not 2 <= n <= 31:
+            return None
+        value = float(n)
+    if phrase.never and re.compile(phrase.never, re.I).match(text, match.end()):
+        return None
+    if phrase.one_needs and n == 1 and not re.compile(phrase.one_needs, re.I).match(text, match.end()):
+        return None
+    qualifier = tongue.qualifier.search(text, 0, match.start())
+    start = qualifier.start() if qualifier else match.start()
+    if tongue.negated.search(text, 0, start):
+        return None
+    after = tongue.after.match(text, match.end())
+    end = after.end() if after else match.end()
+    side = (after.lastgroup if after else None) or (qualifier.lastgroup if qualifier else "")
+    direction = phrase.direction or ("" if side == "about" else side)
+    if phrase.flip:
+        direction = {"up": "down", "down": "up"}.get(direction, "")
+    core = match.group(0).lower().split()
+    return _Claim(
+        kind, value, direction, " ".join(text[start:end].split()), r"\s*".join(map(re.escape, core)), phrase.of_whole,
+        plurality=phrase.plurality, quantifier=phrase.quantifier, span=(start, end),
+    )
+
+
+def _claims(text: str) -> list[_Claim]:
+    """
+    The shares and multiples ``text`` states in words, in English or in one
+    of the four other languages an answer is written in, each once: French
+    "le double" is also English "double", and the reading that takes in its
+    qualifier ("plus du double") is the one kept.
+    """
+    found = sorted([*_worded(text), *_worded_elsewhere(text)], key=lambda c: (c.span[0], c.span[0] - c.span[1]))
+    out: list[_Claim] = []
+    for claim in found:
+        if not out or claim.span[0] >= out[-1].span[1]:
+            out.append(claim)
+    return out
+
+
+@dataclasses.dataclass(frozen=True)
+class Table:
+    """One query result with its shape: which value is in which row and column."""
+
+    columns: T.Sequence[T.Any] = ()
+    rows: T.Sequence[T.Sequence[T.Any]] = ()
+    #: How many rows the query said it has; the rows given, when it did not.
+    row_count: int | None = None
+
+
+#: How many of a result's rows are looked at one by one. A column's total is
+#: taken over all of them.
+_TABLE_ROWS = 200
+#: A column whose whole numbers are shares ("pct_within_target" of 47), and
+#: one whose whole numbers are ratios ("ratio" of 2).
+_SHARE_COLUMN = frozenset("pct percent percentage share rate ratio proportion fraction".split())
+_RATIO_COLUMN = frozenset("ratio multiple multiplier times factor fold".split())
+#: Words of a column's name that say how it was computed and not what it counts.
+_NOT_A_THING = frozenset(
+    "count cnt num number total sum pct percent percentage share rate ratio avg average mean median min max n of "
+    "the in per by with within and to on at for is are day hour minute business id name key".split()
+)
+#: How a row that holds the whole of the others is labelled.
+_WHOLE_LABEL = frozenset(
+    "all total overall combined citywide statewide everything gesamt insgesamt alle todos todas tous toutes "
+    "总计 合计 全部 总数".split()
+) | {"grand total", "all requests", "all cities", "total general"}
+
+
+def _measure(cell: T.Any) -> float | None:
+    """
+    A cell as a number, if it is one. Text is one when it is a decimal the
+    query formatted ("0.47"); a label that looks like a number ("78701") is
+    still a label.
+    """
+    if isinstance(cell, bool):
+        return None
+    if isinstance(cell, (int, float, decimal.Decimal)):
+        return float(cell)
+    if isinstance(cell, str) and "." in cell:
+        return as_number(cell)
+    return None
+
+
+def _singular(word: str) -> str:
+    if word.endswith("ies") and len(word) > 4:
+        return word[:-3] + "y"
+    return word[:-1] if word.endswith("s") and not word.endswith("ss") and len(word) > 3 else word
+
+
+def _name_words(name: T.Any) -> set[str]:
+    return {_singular(word) for word in re.findall(r"[^\W\d_]+", str(name).lower())}
+
+
+def _spoken(text: T.Any) -> str:
+    """A label or a sentence as it is compared: "austin_tx" is named by "Austin TX", and by "**austin-tx**"."""
+    return " ".join(re.sub(r"[_\-–—/*`]+", " ", str(text).lower()).split())
+
+
+class _Shape:
+    """One :class:`Table`, read once for what :class:`_Results` asks of it."""
+
+    def __init__(self, table: Table):
+        rows = [list(row) for row in table.rows]
+        self.row_count = len(rows) if table.row_count is None else int(table.row_count)
+        self.names_known = bool(table.columns)
+        names = [str(name) for name in table.columns]
+        width = max([len(names), *(len(row) for row in rows)], default=0)
+        names += [""] * (width - len(names))
+        measured = [{j: n for j, n in enumerate(map(_measure, row)) if n is not None} for row in rows]
+        #: Each row's positive numbers by column: a share is of something.
+        self.numbers = [{j: n for j, n in cells.items() if n > 0} for cells in measured[:_TABLE_ROWS]]
+        #: The same without the cells whose whole numbers are counts.
+        self._typed = [
+            {j for j, n in cells.items() if not isinstance(row[j], int)} for row, cells in zip(rows, self.numbers)
+        ]
+        number_columns = {j for cells in measured for j in cells}
+        label_columns = {j for row in rows[:_TABLE_ROWS] for j, cell in enumerate(row) if isinstance(cell, str)}
+        label_columns -= number_columns
+        self.share_columns = {j for j in number_columns if _name_words(names[j]) & _SHARE_COLUMN}
+        self.ratio_columns = {j for j in number_columns if _name_words(names[j]) & _RATIO_COLUMN}
+        #: What the rows are, by the last word of a label's column ("city",
+        #: the "bucket" of "reopen_bucket"), and what is counted in them
+        #: ("request", the "reopen" of "reopens").
+        self.label_words = {
+            _singular(words[-1]) for j in label_columns for words in [re.findall(r"[^\W\d_]+", names[j].lower())] if words
+        } - _NOT_A_THING
+        self.measure_words = set().union(*(_name_words(names[j]) for j in number_columns)) - _NOT_A_THING - self.label_words
+        labels = [
+            [_spoken(cell) if isinstance(cell, str) else None for j, cell in enumerate(row) if j in label_columns]
+            for row in rows[:_TABLE_ROWS]
+        ]
+        self._labels = [[label for label in row if label] for row in labels]
+        self._patterns: list[tuple[int, re.Pattern]] | None = None
+        #: What a cell of a column may be a share of: the column's total, or
+        #: the one row that is the total of the others (a rollup, an "all" row).
+        self.wholes: dict[int, float] = {}
+        #: Which row that is, where it is one.
+        self.whole_rows: dict[int, int] = {}
+        #: The columns that share a whole out among the rows: each group's
+        #: part of the total, which add up to all of it.
+        self.shared_out: set[int] = set()
+        #: The largest of a column's groups, that row left out.
+        self.peaks: dict[int, float] = {}
+        #: The largest value of a column, whatever its row is.
+        self.tops: dict[int, float] = {}
+        #: The totals down a column's first rows: "the top three account for half".
+        self.running: dict[int, list[float]] = {}
+        for j in number_columns:
+            column = [(i, cells[j]) for i, cells in enumerate(measured) if cells.get(j, 0) > 0]
+            if len(column) < 2:
+                continue
+            total = sum(n for _, n in column)
+            top_row, top = max(column, key=lambda cell: cell[1])
+            is_whole = (len(column) >= 3 and abs(2 * top - total) <= 1e-6 * top) or self._whole_row(labels, top_row)
+            groups = [n for i, n in column if not (is_whole and i == top_row)]
+            self.wholes[j] = top if is_whole else total
+            if is_whole:
+                self.whole_rows[j] = top_row
+            by_name = _name_words(names[j]) & {"share", "proportion", "fraction"}
+            if by_name or any(abs(total - all_of_it) <= 0.02 * all_of_it for all_of_it in (1.0, 100.0)):
+                self.shared_out.add(j)
+            self.peaks[j] = max(groups)
+            self.tops[j] = top
+            self.running[j] = list(itertools.accumulate(groups[:10]))[1:-1 if len(groups) <= 10 else None]
+
+    @staticmethod
+    def _whole_row(labels: list[list[str | None]], i: int) -> bool:
+        if i >= len(labels) or not labels[i]:
+            return False
+        # A rollup's row has no label where the others have one.
+        return any(label is None or label in _WHOLE_LABEL for label in labels[i])
+
+    def named_in(self, sentence: str) -> list[int]:
+        """The rows a sentence names, by a label of theirs: "Austin" names the row of "austin_tx"."""
+        if self._patterns is None:
+            self._patterns = []
+            for i, labels in enumerate(self._labels):
+                for label in labels:
+                    said = [label]
+                    # A state or a country code after the name is seldom said.
+                    head, _, tail = label.rpartition(" ")
+                    if head and len(tail) <= 2:
+                        said.append(head)
+                    for form in said:
+                        if not 3 <= len(form) <= 60 or not any(c.isalpha() for c in form):
+                            continue
+                        if form.isascii():
+                            plural = rf"{re.escape(form[:-1])}(?:y|ies)" if form.endswith("y") else rf"{re.escape(form)}(?:e?s)?"
+                            self._patterns.append((i, re.compile(rf"(?<![a-z0-9]){plural}(?![a-z0-9])")))
+                        else:
+                            self._patterns.append((i, re.compile(re.escape(form))))
+        return sorted({i for i, pattern in self._patterns if pattern.search(sentence)})
+
+    def cells(self, rows: T.Iterable[int]) -> T.Iterator[tuple[int, int, float]]:
+        for i in rows:
+            for j, n in self.numbers[i].items():
+                yield i, j, n
+
+    def is_share(self, i: int, j: int) -> bool:
+        """Whether a whole number there may be a percentage: a count of 47 is not "nearly half"."""
+        return not self.names_known or j in self.share_columns or j in self._typed[i]
+
+    def is_ratio(self, i: int, j: int) -> bool:
+        """Whether a whole number there may be a ratio: 2.0 from a division is "double", a count of 2 is not."""
+        return j in self.ratio_columns or j in self._typed[i]
+
+
+class _Results:
+    """
+    What a share or a multiple said in words may be said of, given the
+    results as tables. With the values in one pool, some pair of them is in
+    nearly any ratio: of three plants that made 987, 800 and 1,900, "north
+    made half of all widgets" was borne out by 987 against 1,900, and "half
+    of the plants" by two rows of four whatever was said. Here the sentence
+    decides where to look:
+
+    - a row it names ("North", for the row of ``north``) narrows that result
+      to the rows named;
+    - a part of a whole ("half of", "a third", "most") is a returned share,
+      two values of one row, a value against its column's total or its row's
+      (the total being the row that is the sum of the others, where there is
+      one), the named rows together against it, or the first rows together
+      where none is named. Not two values of two rows that nothing relates;
+    - what is left of a share ("94.7% are not open") counts within a row,
+      of a returned rate, and of a column's total only where no row is
+      named: "north made more than half" is not borne out by north's small
+      share of the total;
+    - one value against another ("twice as many", "halved", "half of
+      north's") is two values of one row or of one column, between the
+      named rows when several are named and from a named row to any other
+      when one is;
+    - a share of the rows ("half of the districts") counts unless the words
+      after it are what a column counts ("half of all requests"), or rows
+      are named and what follows is not what the rows are;
+    - "most" is also said of the largest group among several, and is taken
+      so where a named row is its column's largest, or no row is named.
+
+    Values with no shape (an earlier turn's, the user's) stand against
+    everything, as before.
+    """
+
+    def __init__(
+        self,
+        tables: T.Sequence[Table],
+        cells: T.Iterable[float],
+        theirs: T.Iterable[float],
+        told: T.Iterable[float],
+    ):
+        self._shapes = [_Shape(table) for table in tables]
+        # By what the flat list reads as a number, so that a label that
+        # looks like one ("78701") is not a value with no row either.
+        shaped = {n for table in tables for row in table.rows for n in map(as_number, row) if n is not None}
+
+        def some(values: T.Iterable[float], limit: int) -> list[float]:
+            return [v for v in dict.fromkeys(values) if v > 0][:limit]
+
+        #: Returned by an earlier turn, or said by the user: no row, no column.
+        self._loose = some([*(v for v in cells if v not in shaped), *theirs], _DERIVATION_VALUES)
+        self._told = list(told)
+
+    def bear_out(self, claim: _Claim, sentence: str) -> bool:
+        """Whether something returned makes ``claim`` true, where ``sentence`` says to look."""
+        low, high = claim.range()
+        low, high = low - 1e-9, high + 1e-9
+        named = [shape.named_in(_spoken(sentence)) for shape in self._shapes]
+        picked = [rows or range(len(shape.numbers)) for shape, rows in zip(self._shapes, named)]
+        if claim.plurality and self._largest(named):
+            return True
+        if self._returned(claim, picked, low, high):
+            return True
+        if not claim.of_whole:
+            return any(low <= ratio <= high for ratio in self._against_each_other(named, picked))
+        if any(low <= share <= high for share in self._parts(named, picked)):
+            return True
+        return self._of_the_rows(sentence[claim.span[1]:], named, low, high)
+
+    def _returned(self, claim: _Claim, picked: list, low: float, high: float) -> bool:
+        """A value that is the share (0.47, or 47) or the multiple (2.1) itself."""
+        share = claim.kind == "share"
+        for shape, rows in zip(self._shapes, picked):
+            for i, j, n in shape.cells(rows):
+                part = n if 0 < n < 1 else n / 100.0 if 1 < n <= 100 and shape.is_share(i, j) else None
+                if share and part is not None and low <= part <= high:
+                    return True
+                # "Most met the target" and "four in five were on time" of a
+                # breach rate of 0.2: what is left of a rate, as "80%" is
+                # one step of arithmetic on it. Never what is left of one
+                # group's share of them all, which is the other groups.
+                if share and part is not None and low <= 1 - part <= high and j not in shape.shared_out:
+                    return True
+                if not share and low <= n <= high and (not n.is_integer() or shape.is_ratio(i, j)):
+                    return True
+        for n in (*self._loose, *self._told):
+            if share and ((0 < n < 1 and low <= n <= high) or (1 < n <= 100 and low <= n / 100.0 <= high)):
+                return True
+            if not share and low <= n <= high and not float(n).is_integer():
+                return True
+        return False
+
+    def _parts(self, named: list, picked: list) -> T.Iterator[float]:
+        """Every share of a whole the results hold, among the rows ``picked``."""
+        across: list[tuple[int, float]] = []
+        for t, (shape, rows) in enumerate(zip(self._shapes, picked)):
+            is_named = bool(named[t])
+            for i in rows:
+                values = list(shape.numbers[i].values())
+                # Two values of one row: 1,400 late of 2,843, and the 1,443 that are not.
+                for a, b in itertools.combinations(values, 2):
+                    if a != b:
+                        yield min(a, b) / max(a, b)
+                        yield 1 - min(a, b) / max(a, b)
+                if len(values) >= 3:
+                    yield from (n / sum(values) for n in values)
+            for i, j, n in shape.cells(rows):
+                whole = shape.wholes.get(j)
+                if whole and n < whole:
+                    yield n / whole
+                    if not is_named:
+                        yield 1 - n / whole
+                if is_named and shape.whole_rows.get(j) == i:
+                    # The row named is the whole: "of the 1,000 in total, half are north's".
+                    yield from (other / n for cells in shape.numbers for other in (cells.get(j, 0),) if 0 < other < n)
+            if is_named and len(rows) > 1:
+                # Two named rows, one column, the larger of them the largest
+                # there is: "north's 500 of the 1,000 for all plants".
+                for (i, j, a), (k, l, b) in itertools.combinations(shape.cells(rows), 2):
+                    if i != k and j == l and a != b and max(a, b) >= shape.tops.get(j, math.inf):
+                        yield min(a, b) / max(a, b)
+                # And the named rows together: "potholes and graffiti make up half".
+                for j, whole in shape.wholes.items():
+                    together = sum(shape.numbers[i].get(j, 0) for i in rows if shape.whole_rows.get(j) != i)
+                    if 0 < together < whole:
+                        yield together / whole
+            if not is_named:
+                for j, partials in shape.running.items():
+                    yield from (partial / shape.wholes[j] for partial in partials if partial < shape.wholes[j])
+            across += [(t, n) for _, _, n in shape.cells(rows)][:_DERIVATION_VALUES]
+            across += [(t, whole) for whole in shape.wholes.values()]
+        # Two results, an earlier turn's values, the user's own numbers:
+        # nothing says which is a part of which, so any two may be.
+        across += [(-1 - k, n) for k, n in enumerate(self._loose)]
+        for (t, a), (u, b) in itertools.combinations(across[: 2 * _DERIVATION_VALUES], 2):
+            if t != u and a != b:
+                yield min(a, b) / max(a, b)
+                yield 1 - min(a, b) / max(a, b)
+
+    def _against_each_other(self, named: list, picked: list) -> T.Iterator[float]:
+        """
+        Every ratio of one value to another that a sentence may mean: two
+        values of one row, or of one column. Of a named row's value to
+        another's when rows are named, and between named rows when several
+        are: "north made twice as many as south" is north's against south's.
+        """
+        several = sum(map(len, named)) > 1
+        first: list[tuple[int, float]] = []
+        for t, (shape, rows) in enumerate(zip(self._shapes, picked)):
+            others = named[t] if several else range(len(shape.numbers))
+            for i, j, a in itertools.islice(shape.cells(rows), _DERIVATION_VALUES):
+                in_the_row = (b for l, b in shape.numbers[i].items() if l != j)
+                in_the_column = (shape.numbers[k].get(j, 0) for k in others if k != i)
+                yield from (ratio for b in (*in_the_row, *in_the_column) if b > 0 and a != b for ratio in (a / b, b / a))
+            if named[t] or not any(named):
+                first += [(t, a) for _, _, a in itertools.islice(shape.cells(rows), _DERIVATION_VALUES)]
+        # Against another result's values, an earlier turn's, the user's:
+        # nothing says which stands against which.
+        second = [(t, b) for t, shape in enumerate(self._shapes) for _, _, b in shape.cells(range(len(shape.numbers)))]
+        second = [*second[:_DERIVATION_VALUES], *((None, b) for b in self._loose)]
+        if not any(named):
+            first += [(-1 - k, a) for k, a in enumerate(self._loose)]
+        for t, a in first:
+            for u, b in second:
+                if t != u and a != b:
+                    yield a / b
+                    yield b / a
+
+    def _of_the_rows(self, after: str, named: list, low: float, high: float) -> bool:
+        """Whether that share of some result's rows exists: "half of the districts" of ten rows."""
+        words = {_singular(word) for word in re.findall(r"[^\W\d_]+", after.lower())[:5]}
+        for shape in self._shapes:
+            rows = shape.row_count
+            if rows < 2:
+                continue
+            if not words & shape.label_words and (words & shape.measure_words or any(named)):
+                continue
+            if max(1, math.ceil(low * rows)) <= min(rows - 1, math.floor(high * rows)):
+                return True
+        return False
+
+    def _largest(self, named: list) -> bool:
+        """Whether "most" may mean the largest group: a named row that is its column's, or several rows and none named."""
+        if not any(named):
+            return any(len(shape.numbers) > 1 for shape in self._shapes)
+        # Of counts, or of the parts of a whole: the group with the highest
+        # rate is not where most of anything is.
+        return any(
+            n >= shape.peaks.get(j, math.inf) and (j in shape.shared_out or (n >= 1 and j not in shape.share_columns))
+            for shape, rows in zip(self._shapes, named)
+            for _, j, n in shape.cells(rows)
+        )
 
 
 def _borne_out(claim: _Claim, pool: T.Iterable[float], ratios: _Ratios, row_counts: T.Iterable[int] = ()) -> bool:
@@ -640,6 +1387,7 @@ def unsupported_numbers(
     stated: T.Iterable[float] = (),
     instructions: str = "",
     row_counts: T.Iterable[int] = (),
+    tables: T.Sequence[Table] | None = None,
 ) -> list[str]:
     """
     Numbers shown in ``answer`` that nothing accounts for, up to the rounding
@@ -656,8 +1404,9 @@ def unsupported_numbers(
     read that way where that is the reading something accounts for.
 
     A share or a multiple said in words ("about half", "a third of", "twice
-    as many") is reported, as written, when no returned value is that share
-    and no two of them stand in that relation: see :func:`_worded`.
+    as many", "one in four", "most", "die Hälfte", "两倍") is reported, as
+    written, when no returned value is that share and no two of them stand
+    in that relation: see :func:`_worded` and :class:`_Results`.
 
     :param tool_values: What the queries returned. A number is accounted for
         when it is one of these or one step of arithmetic on two of them.
@@ -678,6 +1427,11 @@ def unsupported_numbers(
     :param row_counts: How many rows each result has, for the same numbers
         in ``tool_values``: no part of a share, but what "half of the
         districts" counts.
+    :param tables: The same results with their shape, when the caller has
+        it. A share said in words is then looked for where the sentence
+        points (the row it names, that row's share of its column) and not
+        among every pair of values: see :class:`_Results`. Left out, every
+        returned value may stand against every other.
     """
     known = [n for n in (as_number(v) for v in tool_values) if n is not None]
     totals = list(totals)
@@ -734,15 +1488,23 @@ def unsupported_numbers(
             cells.remove(n)
     said = f"{question}\n{handed}"
     of_a_whole, of_each_other = _Ratios([*cells, *totals, *theirs]), _Ratios([*cells, *theirs])
-    pool = [*cells, *totals, *theirs, *stated_numbers(handed), *stated]
-    for claim in _worded(text):
-        if claim.said_in(said) or claim.written in out:
-            continue
-        borne_out = (
-            _borne_out(claim, pool, of_a_whole, row_counts) if claim.of_whole else _borne_out(claim, pool, of_each_other)
-        )
-        if not borne_out:
-            out.append(claim.written)
+    told = [*stated_numbers(handed), *stated]
+    pool = [*cells, *totals, *theirs, *told]
+    results = _Results(tables, cells, theirs, told) if tables is not None else None
+    for sentence in _CLAIM_SENTENCE_END.split(text):
+        for claim in _claims(sentence):
+            if claim.said_in(said) or claim.written in out:
+                continue
+            if claim.quantifier and not cells:
+                continue
+            if results is not None:
+                borne_out = results.bear_out(claim, sentence)
+            elif claim.of_whole:
+                borne_out = _borne_out(claim, pool, of_a_whole, row_counts)
+            else:
+                borne_out = _borne_out(claim, pool, of_each_other)
+            if not borne_out:
+                out.append(claim.written)
     return out
 
 
@@ -772,6 +1534,15 @@ _NOT_THAT_VALUE = re.compile(
     r")\s+[$€£]?$",
     re.I,
 )
+#: A figure that names itself a setting: "more than the 45-day target",
+#: "over 45 days, the limit". No column name has to say so.
+_A_SETTING_AFTER = re.compile(
+    r"[\s-]*(?:(?:business|calendar|working)[\s-]+)?(?:days?|hours?|hrs?|minutes?|mins?|weeks?|months?|%|percent)?[\s-]*"
+    r"(?:[,(]\s*(?:(?:the|its|their|a|an|our)\s+)?|\s(?:is|are|was|as)\s+(?:the|its|their|a|an|our)\s+)?(?:[\w-]+\s+)?"
+    r"(?:target|threshold|limit|goal|cut-?off|sla|deadline|cap|ceiling|floor|maximum|minimum|benchmark|standard|"
+    r"allowance|window|requirement|commitment|objective)s?\b",
+    re.I,
+)
 #: How such a phrase is reported, for telling it from a number: see :func:`is_misstated`.
 _MISSTATED = re.compile(rf"(?:{_UP}|{_DOWN}|{_NEAR}|{_UP_COMPARING}|{_DOWN_COMPARING}|over|above|under|below)\s", re.I)
 
@@ -779,14 +1550,27 @@ _MISSTATED = re.compile(rf"(?:{_UP}|{_DOWN}|{_NEAR}|{_UP_COMPARING}|{_DOWN_COMPA
 #: How a share or a multiple said in words ends when it is reported: no number does.
 _WORDED_ITEM = re.compile(
     rf"(?:\bhalf|\bhalv(?:ed|ing)|\bfifty[\s-]fifty|\btwice|\b(?:doubl|tripl|trebl|quadrupl)(?:e|es|ed|ing)"
-    rf"|\b(?:third|quarter|fifth|tenth)s?|fold|\btimes|(?:\d|\b(?:{_COUNT_WORD}))\s?[x×])$",
+    rf"|\b(?:third|quarter|fifth|tenth)s?|fold|\btimes|(?:\d|\b(?:{_COUNT_WORD}))\s?[x×]"
+    rf"|\bmost|\b(?:major|minor)ity"
+    rf"|(?:\b(?:one|{_COUNT_WORD})|\d)\s+(?:in|out\s+of|(?:in|of|out\s+of)\s+every)\s+(?:{_COUNT_WORD}|\d{{1,2}}))$",
     re.I,
 )
 
 
 def is_worded(reported: str) -> bool:
-    """Whether a reported item is a share or a multiple said in words ("more than half", "3x"), and not a number."""
-    return bool(_WORDED_ITEM.search(reported))
+    """
+    Whether a reported item is a share or a multiple said in words ("more
+    than half", "3x", "one in four", "plus du double", "一半以上"), and not a
+    number.
+    """
+    if _WORDED_ITEM.search(reported):
+        return True
+    return any(
+        match.end() == len(reported) or tongue.after.fullmatch(reported, match.end())
+        for tongue in _TONGUES
+        for pattern, _ in tongue.phrases
+        for match in pattern.finditer(reported)
+    )
 
 
 def is_misstated(reported: str) -> bool:
@@ -839,8 +1623,9 @@ def misstated_values(
     - a number the user or the query set is a threshold being restated ("more
       than 500 requests" of ``HAVING COUNT(*) > 500``). So is one a query
       returned as a parameter (``parameters``): "open more than 45 days" of
-      a tenant's target of 45. A length of time is otherwise a value like
-      any other: "a median of more than 45.2 days" of a returned 45.2;
+      a tenant's target of 45, and one the sentence itself calls a setting
+      ("more than the 45-day target"). A length of time is otherwise a value
+      like any other: "a median of more than 45.2 days" of a returned 45.2;
     - another figure of the same kind in the sentence that is on the side the
       words say ("3,100, more than 2,843 in the south") makes it a
       comparison, which is left alone. One that is not ("more than 2,843
@@ -876,6 +1661,8 @@ def misstated_values(
             if qualifier is None or shown.scale != 1.0 or shown.value in set_by_someone:
                 continue
             if not _exactly(shown, known) or _exactly(shown, applied):
+                continue
+            if _A_SETTING_AFTER.match(sentence, shown.start + len(shown.written)):
                 continue
             kind = qualifier.lastgroup
             side, comparing = kind.split("_")[0], kind.endswith("_comparing")
