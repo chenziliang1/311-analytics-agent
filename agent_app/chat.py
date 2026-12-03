@@ -203,7 +203,7 @@ def _run_locked(agent, request_body: RequestBody, observer: TurnObserver | None,
             reasoning, answer = "\n\n".join(r for r in (reasoning, again) if r), second
         else:
             debug(f"[Agent] no second answer to show ({still or 'none, or markup'}): showing the results")
-            answer, withheld = withheld_answer(results()), True
+            answer, withheld = withheld_answer(results(), asked), True
 
     return ChatResult(
         answer=answer or EMPTY_ANSWER,

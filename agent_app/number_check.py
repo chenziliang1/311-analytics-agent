@@ -17,23 +17,26 @@ warning, in a definition the query was built from, in its own instructions
 (a share those instructions give of the data excepted: "about 8% of
 requests" is the data described, and an answer that repeats it has queried
 nothing). A number the answer writes out ("about three thousand") is read
-as one in digits is.
+as one in digits is, and one grouped the German or French way ("2.843",
+"2 843", "24,1 %") is read that way where that is what a query returned.
 
-One sentence around a right number is caught as well: a returned value put
-as more or less than it is ("more than 2,843" of a query that returned
-2,843).
+Two kinds of sentence without a wrong number in them are caught as well: a
+returned value put as more or less than it is ("more than 2,843" of a query
+that returned 2,843), and a share or a multiple said in words that no two
+returned values bear out ("nearly half", "twice as many").
 
 What happens next is the deployment's choice (``UNVERIFIED_NUMBERS``):
 
 - ``warn``: the answer is shown, with the numbers in a grey line under it.
 - ``block``: the answer is not shown. The agent is told which numbers and
   writes it again (``chat``); if the second answer has one too, the user gets
-  the query results themselves and a sentence saying why.
+  the query results themselves and a sentence saying why, in the language
+  they asked in where that is one of five (:func:`notice_language`).
 
 Either way the turn's metrics count it, so a rise shows on the dashboard.
 
 What this does not do: check that the arithmetic was the right arithmetic, or
-that the words around a number are true beyond that one case. A wrong label
+that the words around a number are true beyond those two cases. A wrong label
 on a right number passes; that is the judge's to catch, in the eval. Nor can
 it tell a number the user stated and the answer repeats as a finding from one
 the answer repeats to correct: both are the user's number, so both pass, and
@@ -44,7 +47,7 @@ import json
 import re
 import typing as T
 
-from .eval.grounding import is_misstated, misstated_values, stated_numbers, unsupported_numbers
+from .eval.grounding import is_misstated, is_worded, misstated_values, stated_numbers, unsupported_numbers
 
 WARN = "warn"
 BLOCK = "block"
@@ -120,6 +123,38 @@ def result_totals(output: dict) -> list[float]:
     return list(totals)
 
 
+#: What a column is named for when its values are settings and not
+#: measurements: "target_business_days", "sla_days", "threshold".
+_SETTING = frozenset(
+    "target targets threshold thresholds limit limits goal goals cutoff allowed allowance quota benchmark budget "
+    "escalation sla policy".split()
+)
+#: And what makes such a column a measurement after all: "pct_within_target",
+#: "sla_breach_rate", "avg_target_days".
+_MEASURED = frozenset(
+    "within over under met missed above below pct percent percentage rate share ratio count cnt num total sum "
+    "breach breached breaches attainment avg average mean median actual diff gap vs".split()
+)
+
+
+def result_parameters(output: dict) -> list[float]:
+    """
+    The values in one result that are settings and not measurements, by the
+    name of their column. "Open more than 45 days" restates a target of 45
+    the query returned; "more than 2,843 requests" of a count of 2,843 says
+    something that is not so (``grounding.misstated_values``). A threshold
+    written into the SQL needs none of this: the SQL is text the agent was
+    handed.
+    """
+    out: dict[float, None] = {}
+    rows = [list(row) for row in output.get("rows") or []]
+    for i, column in enumerate(output.get("columns") or []):
+        words = set(re.findall(r"[a-z]+", str(column).lower().replace("cut_off", "cutoff")))
+        if words & _SETTING and not words & _MEASURED:
+            out.update((n, None) for n in (_number(row[i]) for row in rows if i < len(row)) if n is not None)
+    return list(out)
+
+
 def _handed(results: T.Sequence[tuple[str, dict]]) -> list[str]:
     """The text the tools gave the agent this turn, other than rows."""
     seen = []
@@ -140,10 +175,12 @@ def _handed(results: T.Sequence[tuple[str, dict]]) -> list[str]:
 def turn_stated(results: T.Sequence[tuple[str, dict]]) -> list[float]:
     """
     The numbers this turn's tools stated in words, for the next turn's check:
-    a follow-up may repeat the threshold the first query filtered on. Sent to
-    the browser and back with the history, as the returned values are.
+    a follow-up may repeat the threshold the first query filtered on, or the
+    target it returned (:func:`result_parameters`). Sent to the browser and
+    back with the history, as the returned values are.
     """
-    return stated_numbers("\n".join(_handed(results)))[:TURN_STATED]
+    settings = [n for name, output in results if name in _TOOLS_WITH_ROWS for n in result_parameters(output)]
+    return list(dict.fromkeys([*stated_numbers("\n".join(_handed(results))), *settings]))[:TURN_STATED]
 
 
 def unverified_numbers(
@@ -170,29 +207,38 @@ def unverified_numbers(
     :param instructions: The agent's own instructions. "311" and "120
         cities" are in them, and are not data; a share in them is
         (:func:`instruction_parameters`).
-    :return: Each number nothing accounts for, as written, and after them
-        each returned value the answer puts as more or less than it is
-        ("more than 2,843"; see ``grounding.misstated_values``).
+    :return: Each number nothing accounts for, as written; each share or
+        multiple said in words that nothing bears out ("nearly half"); and
+        after them each returned value the answer puts as more or less than
+        it is ("more than 2,843"; see ``grounding.misstated_values``).
     """
     if not answer:
         return []
     # A ```chart block stays in the answer on purpose: a chart drawn with a
     # number no query returned is the same claim as a sentence with it.
-    values: list = list(earlier_values)
+    cells: list = list(earlier_values)
     totals: list[float] = []
+    row_counts: list[int] = []
+    # A setting an earlier turn's query returned came back with what that turn stated.
+    settings: list[float] = list(earlier_stated)
     for name, output in results:
         if name not in _TOOLS_WITH_ROWS:
             continue
         for row in output.get("rows") or []:
-            values.extend(row)
-        if output.get("row_count") is not None:
-            values.append(output["row_count"])
+            cells.extend(row)
+        if _number(output.get("row_count")) is not None:
+            row_counts.append(int(output["row_count"]))
         totals += result_totals(output)
+        settings += result_parameters(output)
+    values = [*cells, *row_counts]
     question, handed, told = "\n".join(conversation), "\n".join(_handed(results)), instruction_parameters(instructions)
     flagged = unsupported_numbers(
-        answer, values, question, totals=totals, handed=handed, stated=earlier_stated, instructions=told
+        answer, values, question, totals=totals, handed=handed, stated=earlier_stated, instructions=told,
+        row_counts=row_counts,
     )
-    flagged += misstated_values(answer, values, question, "\n".join([handed, told]))
+    flagged += misstated_values(
+        answer, values, question, "\n".join([handed, told]), parameters=settings, cells=cells
+    )
     return list(dict.fromkeys(flagged))
 
 
@@ -206,15 +252,22 @@ def correction(numbers: T.Sequence[str]) -> str:
     What the agent is told when its answer is held back, as the next user message.
 
     :param numbers: What :func:`unverified_numbers` reported: numbers nothing
-        accounts for, and returned values put as more or less than they are.
+        accounts for, shares and multiples said in words that nothing bears
+        out, and returned values put as more or less than they are.
     """
+    worded = [n for n in numbers if is_worded(n)]
     misstated = [n for n in numbers if is_misstated(n)]
-    unaccounted = [n for n in numbers if not is_misstated(n)]
+    unaccounted = [n for n in numbers if not is_worded(n) and not is_misstated(n)]
     found = []
     if unaccounted:
         found.append(
             "These numbers in it are in no query result, and are not one step of arithmetic on two returned values: "
             f"{', '.join(unaccounted[:_NAMED_NUMBERS])}."
+        )
+    if worded:
+        found.append(
+            "These words state a share or a multiple that no returned value is and no two returned values bear out: "
+            f"{', '.join(worded[:_NAMED_NUMBERS])}."
         )
     if misstated:
         found.append(
@@ -227,7 +280,9 @@ def correction(numbers: T.Sequence[str]) -> str:
         + "\n\n"
         "Write the answer to the user's question again, complete, as if for the first time. For each number that "
         "is in no result, either run a query that returns it (the warehouse computes totals, shares, averages and "
-        "differences exactly) or leave it out. A value a query did return is written as it was returned, never as "
+        "differences exactly) or leave it out. The same goes for a share or a multiple said in words (half, a "
+        "third, twice, double): say it only of a share or a ratio a query returned, or of two returned values that "
+        "stand in it. A value a query did return is written as it was returned, never as "
         "more than, less than or nearly that value. Keep the [RESULT:...] lines, chart blocks and [KB:...] citations "
         "that still apply. Do not mention this check or the earlier message."
     )
@@ -242,15 +297,108 @@ WITHHELD_NO_RESULTS = (
     "I could not confirm the numbers in my answer against a query result, so I am not showing it. "
     "Please ask again, or ask for one figure at a time."
 )
+#: The same three pieces of text by language: with results, without, and what
+#: introduces the definitions. Written by hand, with no number in them: the
+#: notice is all the user gets, and has to read as meant.
+_NOTICES = {
+    "en": (WITHHELD, WITHHELD_NO_RESULTS, "Computed from: "),
+    "de": (
+        "Ich konnte nicht jede Zahl in meiner schriftlichen Zusammenfassung anhand der Abfrageergebnisse "
+        "bestätigen. Deshalb zeige ich stattdessen die Ergebnisse selbst.",
+        "Ich konnte die Zahlen in meiner Antwort nicht anhand eines Abfrageergebnisses bestätigen und zeige sie "
+        "deshalb nicht an. Bitte stellen Sie die Frage noch einmal oder fragen Sie nach einer Kennzahl nach der "
+        "anderen.",
+        "Berechnet aus: ",
+    ),
+    "fr": (
+        "Je n'ai pas pu confirmer chaque chiffre de mon résumé écrit à partir des résultats des requêtes ; "
+        "j'affiche donc les résultats eux-mêmes à la place.",
+        "Je n'ai pas pu confirmer les chiffres de ma réponse à partir d'un résultat de requête, je ne l'affiche "
+        "donc pas. Veuillez reposer la question, ou demander un chiffre à la fois.",
+        "Calculé à partir de : ",
+    ),
+    "es": (
+        "No pude confirmar cada cifra de mi resumen escrito con los resultados de las consultas, así que muestro "
+        "los resultados directamente.",
+        "No pude confirmar las cifras de mi respuesta con el resultado de una consulta, así que no la muestro. "
+        "Vuelva a preguntar, o pida una cifra cada vez.",
+        "Calculado a partir de: ",
+    ),
+    "zh": (
+        "我无法用查询结果逐一核实文字总结里的每个数字，所以改为直接展示查询结果。",
+        "我无法用查询结果核实回答里的数字，所以没有展示这段回答。请再问一次，或者一次只问一个数字。",
+        "计算依据：",
+    ),
+}
+
+#: A language asked for by name, in any of the five: "auf Deutsch", "in
+#: German", "en allemand", "用德语". Asking wins over the language of the asking.
+_ASKED_FOR = {
+    "de": r"\b(?:auf|in)\s+deutsch\b|\bin\s+german\b|\ben\s+allemand\b|\ben\s+alemán\b|用德[语語文]",
+    "fr": r"\ben\s+français\b|\bin\s+french\b|\bauf\s+französisch\b|\ben\s+francés\b|用法[语語文]",
+    "es": r"\ben\s+español\b|\bin\s+spanish\b|\bauf\s+spanisch\b|\ben\s+espagnol\b|用西班牙[语語文]",
+    "zh": r"\bin\s+(?:mandarin\s+)?chinese\b|\bauf\s+chinesisch\b|\ben\s+chinois\b|\ben\s+chino\b|用中文|中文回答",
+    "en": r"\bin\s+english\b|\bauf\s+englisch\b|\ben\s+anglais\b|\ben\s+inglés\b|用英[语語文]",
+}
+#: Common words that belong to one of the four and to none of the others
+#: ("in", "was", "die", "es" and "que" are left out for that reason).
+_COMMON_WORDS = {
+    "en": "the is are was were how many what which of and to for with show me my do does did have has open "
+    "requests last days by this that these those it there",
+    "de": "der das und ist nicht wie viele wurden wurde für mit im dem ein eine einer auf von bis welche welcher "
+    "welches gibt sind waren wird werden zeige zeig mir bitte letzten tagen noch über ich wir oder aber nach "
+    "zum zur anfragen offen",
+    "fr": "le les des est et combien dans pour avec sont une quel quelle quels quelles ont été au aux sur pas "
+    "nous où jours dernier derniers cette ces je demandes ouvertes",
+    "es": "el los las y del con para por una qué cuál cuáles hay están está fueron días últimos solicitudes "
+    "más pero al cuántas cuántos cuantas cuantos sus muestra abiertas",
+}
+_COMMON_WORDS = {language: frozenset(words.split()) for language, words in _COMMON_WORDS.items()}
+_HAN = re.compile(r"[\u4e00-\u9fff]")
+_KANA = re.compile(r"[\u3040-\u30ff]")
 
 
-def withheld_answer(results: T.Sequence[tuple[str, dict]]) -> str:
+def _language_of(text: str) -> str | None:
+    """The language one message is in or asks for, among the five; None when it does not say."""
+    for language, asked_for in _ASKED_FOR.items():
+        if re.search(asked_for, text, re.I):
+            return language
+    if len(_HAN.findall(text)) >= 2 and not _KANA.search(text):
+        return "zh"
+    words = re.findall(r"[^\W\d_]+", text.lower())
+    hits = {language: sum(word in common for word in words) for language, common in _COMMON_WORDS.items()}
+    best = max(hits, key=hits.get)
+    if hits[best] == 0 or (best != "en" and (hits[best] < 2 or hits[best] <= hits["en"])):
+        return "en" if hits["en"] else None
+    return best
+
+
+def notice_language(conversation: T.Sequence[str]) -> str:
+    """
+    The language to say an answer was withheld in: the last message's, or
+    that of the one before when the last is too short to tell ("und im
+    Mai?"). Decided from the words, with no model call: by the time this is
+    needed the model has had its two tries. English when nothing says.
+    """
+    for text in reversed(list(conversation)):
+        language = _language_of(text or "")
+        if language:
+            return language
+    return "en"
+
+
+def withheld_answer(results: T.Sequence[tuple[str, dict]], conversation: T.Sequence[str] = ()) -> str:
     """
     The answer a user gets when the agent's own could not be shown: every
     result with rows, by reference (the browser draws the table from the
     kept rows, as in any answer), every chart drawn from them, and the
     definitions the queries were built from. No sentence of the agent's.
+
+    :param conversation: What the user asked, this turn and before: the
+        notice is in their language (:func:`notice_language`). The titles of
+        the definitions stay as the knowledge base has them.
     """
+    with_results, without, computed_from = _NOTICES[notice_language(conversation)]
     tables, charts, sources = [], [], {}
     for name, output in results:
         if name in _TOOLS_WITH_ROWS and output.get("status") == "ok" and output.get("rows") and output.get("result_id"):
@@ -261,8 +409,8 @@ def withheld_answer(results: T.Sequence[tuple[str, dict]]) -> str:
         elif name == "visualize" and output.get("status") == "ok" and output.get("block"):
             charts.append(str(output["block"]).strip())
     if not tables:
-        return WITHHELD_NO_RESULTS
-    parts = [WITHHELD, *tables, *charts]
+        return without
+    parts = [with_results, *tables, *charts]
     if sources:
-        parts.append("Computed from: " + "; ".join(f"{title} {citation}".strip() for citation, title in sources.items()))
+        parts.append(computed_from + "; ".join(f"{title} {citation}".strip() for citation, title in sources.items()))
     return "\n\n".join(parts)
