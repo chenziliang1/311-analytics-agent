@@ -10,6 +10,8 @@ restricted user sees lists only the keys their role may read, and a document
 their role may not read does not exist for them.
 """
 
+import sys
+
 from ..knowledge import KnowledgeBase, Source, entity_document
 from ..sql_guard import transpile_sql
 from ..semantic_layer.api import EntitySource
@@ -38,8 +40,12 @@ def source_index(deps: WarehouseDeps, user_id: str = "") -> SourceIndexOutput:
     for entity in deps.registry.sources.values():
         result = _run(deps, entity.list_sql, run_as)
         if result.error:
-            # The static index is still worth having; say what is missing.
-            warnings.append(f"{entity.display_name}s could not be listed: {result.error}")
+            # The static index is still worth having; say what is missing,
+            # and keep the database's sentence for the log: the query is the
+            # semantic layer's, so the error is nothing the agent can fix,
+            # and it may name what a visitor has no business knowing.
+            print(f"[Knowledge] listing {entity.name} failed: {result.error}", file=sys.stderr)
+            warnings.append(f"{entity.display_name}s could not be listed right now.")
             continue
         entities[entity.name] = [(str(row[0]), str(row[1])) for row in result.rows]
     return SourceIndexOutput(
@@ -55,7 +61,11 @@ def _read_entity(deps: WarehouseDeps, entity: EntitySource, key: str, run_as: di
     source_id = f"{entity.name}/{key}"
     result = _run(deps, entity.read_sql, run_as, params={"key": key}, max_rows=2)
     if result.error:
-        return SourceOutput(status="error", id=source_id, warning=result.error, semantic_layer_version=version)
+        print(f"[Knowledge] reading {entity.name} failed: {result.error}", file=sys.stderr)
+        return SourceOutput(
+            status="error", id=source_id, warning="This source cannot be read right now. Try again later.",
+            semantic_layer_version=version,
+        )
     if not result.rows:
         # Either no such key, or one the asker's role may not read; the two
         # are the same answer on purpose.
