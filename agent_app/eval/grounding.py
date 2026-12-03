@@ -6,11 +6,15 @@ Which numbers in an answer did no tool ever return?
 The cheap half of the hallucination check. A number is accounted for when a
 result holds it, when it is a total of a result's column or row, when it is
 one step of arithmetic on two of those, or when the agent was handed it in
-words (the question, the SQL, a definition). What is left is reported; what
-this cannot tell is whether the arithmetic was the right arithmetic, or
-whether a sentence miscounts the rows ("three of them are in Quebec"). So in
-the eval its output is evidence handed to the judge, not a verdict; in the
-app it decides whether an answer is shown as written (``number_check``).
+words (the question, the SQL, a definition). What is left is reported,
+whether the answer wrote it in digits or in words ("about three thousand").
+One kind of sentence around a right number is reported too: a returned value
+put as more or less than it is ("more than 2,843" of a query that returned
+2,843). What this cannot tell is whether the arithmetic was the right
+arithmetic, or whether a sentence miscounts the rows ("three of them are in
+Quebec"). So in the eval its output is evidence handed to the judge, not a
+verdict; in the app it decides whether an answer is shown as written
+(``number_check``).
 """
 
 import bisect
@@ -121,11 +125,11 @@ def _spelled_values(words: T.Sequence[str]) -> list[float]:
     return out
 
 
-def _spelled(text: str) -> T.Iterator[tuple[float, bool]]:
+def _spelled(text: str) -> T.Iterator[tuple[float, bool, str]]:
     """
-    Each number ``text`` writes out, and whether as a percentage. "one" on its
-    own is left unread: it is rarely a count ("which one"). So is a size with
-    nothing before it ("a few hundred").
+    Each number ``text`` writes out, whether as a percentage, and the words it
+    was written in. "one" on its own is left unread: it is rarely a count
+    ("which one"). So is a size with nothing before it ("a few hundred").
     """
     for match in _SPELLED.finditer(text):
         words = re.findall(r"[a-z]+", match.group(0).lower())
@@ -134,9 +138,10 @@ def _spelled(text: str) -> T.Iterator[tuple[float, bool]]:
             words = words[1:]
         if len(words) == 1 and (words[0] == "one" or (not counted and (words[0] == "hundred" or words[0] in _LARGE))):
             continue
-        is_percent = bool(_PERCENT_WORD.match(text, match.end()))
+        percent = _PERCENT_WORD.match(text, match.end())
+        written = text[match.start():percent.end() if percent else match.end()]
         for value in _spelled_values(words):
-            yield value, is_percent
+            yield value, bool(percent), written
 
 
 def _decimals(token: str) -> int:
@@ -157,6 +162,8 @@ class _Shown:
     is_percent: bool
     #: 1000 for "150K", else 1. The number is read both ways: as 150, as 150,000.
     scale: float
+    #: Where in the text it starts.
+    start: int = 0
 
 
 def _shown(text: str) -> T.Iterator[_Shown]:
@@ -172,7 +179,7 @@ def _shown(text: str) -> T.Iterator[_Shown]:
                 scale, end = _SCALES[sized.lastgroup], sized.end()
             elif _PERCENT_WORD.match(text, end) or _TO_PERCENT.match(text, end):
                 is_percent = True
-        yield _Shown(token, text[match.start():end], value, _decimals(token), is_percent, scale)
+        yield _Shown(token, text[match.start():end], value, _decimals(token), is_percent, scale, match.start())
 
 
 #: How many numbers are read out of the text an agent was handed. A prompt
@@ -196,7 +203,7 @@ def stated_numbers(text: str) -> list[float]:
             out.setdefault(shown.value / 100.0, None)
         if len(out) >= _STATED_NUMBERS:
             return list(out)
-    for value, is_percent in _spelled(text):
+    for value, is_percent, _ in _spelled(text):
         out.setdefault(value, None)
         if is_percent:
             out.setdefault(value / 100.0, None)
@@ -303,6 +310,7 @@ def unsupported_numbers(
     totals: T.Iterable[float] = (),
     handed: str = "",
     stated: T.Iterable[float] = (),
+    instructions: str = "",
 ) -> list[str]:
     """
     Numbers shown in ``answer`` that nothing accounts for, up to the rounding
@@ -312,6 +320,9 @@ def unsupported_numbers(
     years ("May 2026"), small whole numbers (list sizes, day counts, ranks),
     and a question the agent asks back ("the last 30 days or the last 90?"),
     which offers a choice and states nothing.
+
+    A number the answer writes out is read as one in digits is: "about three
+    thousand" states 3,000, and has to be accounted for like "3,000".
 
     :param tool_values: What the queries returned. A number is accounted for
         when it is one of these or one step of arithmetic on two of them.
@@ -324,17 +335,25 @@ def unsupported_numbers(
         definitions. A number in it is a parameter being restated ("at least
         500", "-100 to 100"), however it is written there (0.2 for "20%").
     :param stated: The same, already read out of the text (an earlier turn's).
+    :param instructions: What the agent is told about its job. A number in it
+        is a name or a parameter ("311", "120 cities", "within 60 days") and
+        accounts for the same number in the answer, but never for a share:
+        "8%" in an answer is a figure about the data, and a stray 8 in the
+        instructions does not make it one a query returned.
     """
     known = [n for n in (as_number(v) for v in tool_values) if n is not None]
     totals = list(totals)
     text = _without_questions(_DATE.sub(" ", _FENCED_SQL.sub(" ", answer)))
     asked = set(_NUMBER.findall(question)) | set(_NUMBER.findall(handed))
+    named = set(_NUMBER.findall(instructions))
     theirs = stated_numbers(question)
     given = [*known, *totals, *theirs, *stated_numbers(handed), *stated]
+    # What accounts for a number that is not written as a share.
+    plain = [*given, *stated_numbers(instructions)]
     derivations = _Derivations(known, [*totals, *theirs])
     out = []
     for shown in _shown(text):
-        if shown.token in asked:
+        if shown.token in asked or (not shown.is_percent and shown.token in named):
             continue
         if shown.decimals == 0 and not shown.is_percent and abs(shown.value) <= 31:
             continue
@@ -343,9 +362,87 @@ def unsupported_numbers(
         # As written, then at the size its suffix gives it: "150K" is
         # accounted for by 150 or by 150,000.
         readings = [(shown.value, 1.0)] + ([(shown.value * shown.scale, shown.scale)] if shown.scale != 1.0 else [])
-        if any(_supported(v, shown.decimals, shown.is_percent, given, scale) for v, scale in readings):
+        pool = given if shown.is_percent else plain
+        if any(_supported(v, shown.decimals, shown.is_percent, pool, scale) for v, scale in readings):
             continue
         if any(derivations.holds(v, shown.decimals, shown.is_percent, scale) for v, scale in readings):
             continue
         out.append(shown.written)
+    for value, is_percent, written in _spelled(text):
+        if not is_percent and abs(value) <= 31:
+            continue
+        if _supported(value, 0, is_percent, given if is_percent else plain) or derivations.holds(value, 0, is_percent):
+            continue
+        out.append(" ".join(written.split()))
+    return out
+
+
+#: Words that say a value is not the value it is. Left out on purpose: a bare
+#: "over" or "under" ("a gap of 20.4 points, over 285,788 closed requests" is
+#: "across"), and "higher than" or "lower than", which compare two values.
+_NOT_THAT_VALUE = re.compile(
+    r"(?<!\bno\s)(?<!\bnot\s)\b("
+    r"(?:more|fewer|less)\s+than|(?:just|well|slightly|a\s+little|a\s+bit)\s+(?:over|above|under|below)|"
+    r"nearly|almost|close\s+to|upwards\s+of|in\s+excess\s+of"
+    r")\s+[$€£]?$",
+    re.I,
+)
+#: How such a phrase is reported, for telling it from a number: see :func:`is_misstated`.
+_MISSTATED = re.compile(r"(?:more|fewer|less|just|well|slightly|a|nearly|almost|close|upwards|in)\b", re.I)
+
+
+def is_misstated(reported: str) -> bool:
+    """Whether a reported item is a returned value put as more or less than it is, and not a number from nowhere."""
+    return bool(_MISSTATED.match(reported)) and any(c.isdigit() for c in reported)
+
+
+def _a_figure(shown: _Shown) -> bool:
+    # Not a list size, a day count or a year: a number an answer states of the data.
+    return not (shown.decimals == 0 and not shown.is_percent and abs(shown.value) <= 31) and not _YEAR.fullmatch(shown.token)
+
+
+def _exactly(shown: _Shown, known: T.Iterable[float]) -> bool:
+    """Whether ``shown`` is one of ``known`` as returned, with nothing rounded away."""
+    for k in known:
+        for candidate in (k, k * 100.0) if shown.is_percent or shown.decimals else (k,):
+            if abs(candidate - shown.value) <= 1e-9 * max(1.0, abs(candidate)):
+                return True
+    return False
+
+
+def misstated_values(answer: str, tool_values: T.Iterable[T.Any], question: str = "", handed: str = "") -> list[str]:
+    """
+    Returned values that ``answer`` puts as more or less than they are: "more
+    than 2,843" or "nearly 2,843" of a query that returned 2,843. Seen live:
+    told that a rounded figure was in no result, the agent wrote the exact one
+    with "more than" in front of it. The number is right and the sentence is
+    not, which the search for unsupported numbers cannot see.
+
+    Narrow on purpose, because a held-back answer costs the user a wait:
+
+    - the value has to be a returned one exactly. "More than 24%" of 0.2412
+      is true, and is left alone;
+    - a number the user or the query set is a threshold being restated ("more
+      than 500 requests" of ``HAVING COUNT(*) > 500``);
+    - a sentence with another figure in it may be comparing the two ("968,
+      more than 733 in the south"), and is left alone.
+
+    :return: Each phrase as written, qualifier first ("more than 2,843").
+    """
+    known = [n for n in (as_number(v) for v in tool_values) if n is not None]
+    if not known:
+        return []
+    # By value, not as written: the query's "n > 2843" is the answer's "more than 2,843".
+    set_by_someone = {shown.value for shown in _shown(f"{question}\n{handed}")}
+    text = _without_questions(_DATE.sub(" ", _FENCED_SQL.sub(" ", answer or "")))
+    out = []
+    for sentence in _SENTENCE_END.split(text):
+        figures = [shown for shown in _shown(sentence) if _a_figure(shown)]
+        if len(figures) != 1:
+            continue
+        shown = figures[0]
+        qualifier = _NOT_THAT_VALUE.search(sentence[:shown.start])
+        if qualifier is None or shown.value in set_by_someone or shown.scale != 1.0 or not _exactly(shown, known):
+            continue
+        out.append(f"{' '.join(qualifier.group(1).split())} {shown.written}")
     return out

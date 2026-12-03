@@ -14,6 +14,7 @@ from agent_app.number_check import (
     WITHHELD,
     WITHHELD_NO_RESULTS,
     correction,
+    instruction_parameters,
     parse_policy,
     result_totals,
     turn_stated,
@@ -195,9 +196,55 @@ def test_words_that_only_look_like_a_number_are_not_one():
     assert stated_numbers("someone made hundreds, nobody a hundredth") == []
 
 
+def test_a_number_the_answer_writes_out_is_read_like_one_in_digits():
+    results = [query([["north", 2843], ["late", 0.25]])]
+    assert unverified_numbers("North made about three thousand widgets.", results) == ["three thousand"]
+    assert unverified_numbers("Forty percent were late.", results) == ["Forty percent"]
+    # Written out and right: the value, a share of it, a count too small to be a result.
+    assert unverified_numbers("North made two thousand eight hundred and forty-three.", results) == []
+    assert unverified_numbers("Twenty-five percent were late, at three plants on twenty-four lines.", results) == []
+    # The user's own, and a parameter the query set, however each was written.
+    assert unverified_numbers("In ninety days.", results, ["How many in the last 90 days?"]) == []
+    assert unverified_numbers("Plants under a hundred and fifty thousand are left out.", [query([], sources=[DEFECT_SCORE])]) == []
+    # Not numbers: see test_words_that_only_look_like_a_number_are_not_one.
+    assert unverified_numbers("Which one? Thousands were made, a few hundred late.", results) == []
+
+
+def test_a_returned_value_put_as_more_or_less_than_it_is():
+    """Seen live: the query returned 2,843 and the rewritten answer said "more than 2,843"."""
+    results = [query([["north", 2843], ["late", 0.2412], ["scrap", 0.25]])]
+    assert unverified_numbers("North made more than 2,843 widgets.", results) == ["more than 2,843"]
+    assert unverified_numbers("Nearly 2,843 widgets in the last 12 months.", results) == ["Nearly 2,843"]
+    assert unverified_numbers("Scrap was just over 25%.", results) == ["just over 25%"]
+    # True of the value behind a rounded one, and of a value that is the ceiling.
+    assert unverified_numbers("More than 24% were late.", results) == []
+    assert unverified_numbers("No more than 2,843 widgets.", results) == []
+    # A threshold the user or the query set is being restated.
+    assert unverified_numbers("Plants with more than 2,843 widgets.", results, ["Which made more than 2,843?"]) == []
+    filtered = [query([["north", 2843]], sql="SELECT plant, n FROM t WHERE n > 2843")]
+    assert unverified_numbers("Plants with more than 2,843 widgets.", filtered) == []
+    # Two figures in one sentence may be a comparison; "over" may be "across".
+    both = [query([["north", 3100], ["south", 2843]])]
+    assert unverified_numbers("North made 3,100, more than 2,843 in the south.", both) == []
+    assert unverified_numbers("A gap of 3 points, over 2,843 widgets.", results) == []
+    # Nothing is put to the user by a question.
+    assert unverified_numbers("Do you mean plants with more than 2,843?", results) == []
+
+
 def test_the_agents_own_instructions_are_not_data():
     assert unverified_numbers("I answer questions about 311 requests.", []) == ["311"]
     assert unverified_numbers("I answer questions about 311 requests.", [], instructions="You analyse 311 data.") == []
+
+
+def test_a_share_in_the_instructions_is_a_figure_about_the_data():
+    told = "You analyse 311 data for 120 shops. About 8% of widgets are scrap. Give at most 8 rows, within 60 days."
+    assert unverified_numbers("I cover 120 shops and look back 60 days.", [], instructions=told) == []
+    # Neither the share itself nor the stray 8 accounts for a share in an answer.
+    assert unverified_numbers("About 8% of widgets are scrap.", [], instructions=told) == ["8%"]
+    assert unverified_numbers("About eight percent are scrap.", [], instructions=told) == ["eight percent"]
+    # A query that returns it does.
+    assert unverified_numbers("About 8% of widgets are scrap.", [query([["scrap", 0.08]])], instructions=told) == []
+    assert instruction_parameters(told) == told.replace("8%", " ")
 
 
 def test_the_policy_is_warn_unless_block_and_a_misspelling_is_an_error():
@@ -211,6 +258,12 @@ def test_the_correction_names_the_numbers():
     assert "987, 41.2%" in text and "not shown to the user" in text
     # Seen live: told that 2,800 was in no result, the agent wrote "more than 2,843" for exactly 2,843.
     assert "written as it was returned" in text
+    # A returned value put as more than it is, is named as that, apart from the numbers nothing returned.
+    both = correction(["987", "more than 2,843", "three thousand"])
+    assert "in no query result, and are not one step of arithmetic on two returned values: 987, three thousand." in both
+    assert "more or less than it is: more than 2,843." in both
+    only = correction(["nearly 2,843"])
+    assert "in no query result" not in only.split("\n\n")[0] and "nearly 2,843." in only
 
 
 def test_a_withheld_answer_is_the_results_the_charts_and_the_definitions():

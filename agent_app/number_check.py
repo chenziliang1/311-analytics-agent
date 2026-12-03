@@ -13,7 +13,15 @@ What counts as accounted for (``eval/grounding.py`` has the arithmetic): a
 value a query returned, this turn or an earlier one; a total of a result's
 column or row; one step of arithmetic on two of those ("3.2 times as many");
 and a number the agent was handed in words: by the user, in the SQL, in a
-warning, in a definition the query was built from, in its own instructions.
+warning, in a definition the query was built from, in its own instructions
+(a share those instructions give of the data excepted: "about 8% of
+requests" is the data described, and an answer that repeats it has queried
+nothing). A number the answer writes out ("about three thousand") is read
+as one in digits is.
+
+One sentence around a right number is caught as well: a returned value put
+as more or less than it is ("more than 2,843" of a query that returned
+2,843).
 
 What happens next is the deployment's choice (``UNVERIFIED_NUMBERS``):
 
@@ -25,14 +33,18 @@ What happens next is the deployment's choice (``UNVERIFIED_NUMBERS``):
 Either way the turn's metrics count it, so a rise shows on the dashboard.
 
 What this does not do: check that the arithmetic was the right arithmetic, or
-that the words around a number are true. A wrong label on a right number
-passes; that is the judge's to catch, in the eval.
+that the words around a number are true beyond that one case. A wrong label
+on a right number passes; that is the judge's to catch, in the eval. Nor can
+it tell a number the user stated and the answer repeats as a finding from one
+the answer repeats to correct: both are the user's number, so both pass, and
+the rule against the first is the prompt's.
 """
 
 import json
+import re
 import typing as T
 
-from .eval.grounding import stated_numbers, unsupported_numbers
+from .eval.grounding import is_misstated, misstated_values, stated_numbers, unsupported_numbers
 
 WARN = "warn"
 BLOCK = "block"
@@ -61,6 +73,23 @@ _ROW_TOTAL_CELLS = 3
 _ROW_TOTAL_ROWS = 50
 #: How many of a turn's handed numbers travel back with the history.
 TURN_STATED = 300
+
+
+#: A share, as instructions write one: "about 8% of requests", "20 percent".
+_SHARE = re.compile(r"(?<![\w.])\d[\d,]*(?:\.\d+)?\s?(?:%|percent\b)", re.I)
+
+
+def instruction_parameters(instructions: str) -> str:
+    """
+    The agent's instructions without the shares in them. "311", "120 cities"
+    and "within 60 days" are names and parameters an answer may restate. A
+    share ("about 8% of requests land in Other", an example answer's "31.2%")
+    describes the data or stands in for it: said in an answer, it is a figure
+    no query returned, and has to be accounted for like any other. What is
+    left accounts for a plain number only, never for a share
+    (``grounding.unsupported_numbers``).
+    """
+    return _SHARE.sub(" ", instructions or "")
 
 
 def _number(cell: T.Any) -> float | None:
@@ -139,7 +168,11 @@ def unverified_numbers(
     :param earlier_stated: The numbers earlier turns' tools stated in words
         (:func:`turn_stated`), sent back the same way.
     :param instructions: The agent's own instructions. "311" and "120
-        cities" are in them, and are not data.
+        cities" are in them, and are not data; a share in them is
+        (:func:`instruction_parameters`).
+    :return: Each number nothing accounts for, as written, and after them
+        each returned value the answer puts as more or less than it is
+        ("more than 2,843"; see ``grounding.misstated_values``).
     """
     if not answer:
         return []
@@ -155,14 +188,11 @@ def unverified_numbers(
         if output.get("row_count") is not None:
             values.append(output["row_count"])
         totals += result_totals(output)
+    question, handed, told = "\n".join(conversation), "\n".join(_handed(results)), instruction_parameters(instructions)
     flagged = unsupported_numbers(
-        answer,
-        values,
-        "\n".join(conversation),
-        totals=totals,
-        handed="\n".join([*_handed(results), instructions or ""]),
-        stated=earlier_stated,
+        answer, values, question, totals=totals, handed=handed, stated=earlier_stated, instructions=told
     )
+    flagged += misstated_values(answer, values, question, "\n".join([handed, told]))
     return list(dict.fromkeys(flagged))
 
 
@@ -172,13 +202,31 @@ _NAMED_NUMBERS = 20
 
 
 def correction(numbers: T.Sequence[str]) -> str:
-    """What the agent is told when its answer is held back, as the next user message."""
-    named = ", ".join(numbers[:_NAMED_NUMBERS])
+    """
+    What the agent is told when its answer is held back, as the next user message.
+
+    :param numbers: What :func:`unverified_numbers` reported: numbers nothing
+        accounts for, and returned values put as more or less than they are.
+    """
+    misstated = [n for n in numbers if is_misstated(n)]
+    unaccounted = [n for n in numbers if not is_misstated(n)]
+    found = []
+    if unaccounted:
+        found.append(
+            "These numbers in it are in no query result, and are not one step of arithmetic on two returned values: "
+            f"{', '.join(unaccounted[:_NAMED_NUMBERS])}."
+        )
+    if misstated:
+        found.append(
+            "These put a value a query returned as more or less than it is: "
+            f"{', '.join(misstated[:_NAMED_NUMBERS])}."
+        )
     return (
-        "Automatic check, not the user: your last message was not shown to the user. These numbers in it are in "
-        f"no query result, and are not one step of arithmetic on two returned values: {named}.\n\n"
-        "Write the answer to the user's question again, complete, as if for the first time. For each of those "
-        "numbers, either run a query that returns it (the warehouse computes totals, shares, averages and "
+        "Automatic check, not the user: your last message was not shown to the user. "
+        + " ".join(found)
+        + "\n\n"
+        "Write the answer to the user's question again, complete, as if for the first time. For each number that "
+        "is in no result, either run a query that returns it (the warehouse computes totals, shares, averages and "
         "differences exactly) or leave it out. A value a query did return is written as it was returned, never as "
         "more than, less than or nearly that value. Keep the [RESULT:...] lines, chart blocks and [KB:...] citations "
         "that still apply. Do not mention this check or the earlier message."
