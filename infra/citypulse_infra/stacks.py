@@ -365,6 +365,28 @@ class ObservabilityStack(Stack):
                 comparison_operator=cw.ComparisonOperator.GREATER_THAN_OR_EQUAL_TO_THRESHOLD,
                 treat_missing_data=cw.TreatMissingData.NOT_BREACHING,
             ),
+            # The number check at work (UNVERIFIED_NUMBERS=block). The golden
+            # set and the canary rewrite and withhold nothing, so one of
+            # either in a day is worth reading: a number no query returned,
+            # or a true answer the check took for one. A day's sum: a second
+            # one on the same day does not mail again.
+            cw.Alarm(
+                self, "NumberCheckRetries",
+                alarm_description="An answer was written again today because a number in it was in no query result",
+                metric=_metric("NumberCheckRetries", "agent", period=Duration.days(1)),
+                threshold=1, evaluation_periods=1,
+                comparison_operator=cw.ComparisonOperator.GREATER_THAN_OR_EQUAL_TO_THRESHOLD,
+                treat_missing_data=cw.TreatMissingData.NOT_BREACHING,
+            ),
+            cw.Alarm(
+                self, "WithheldAnswers",
+                # What the visitor got was the notice and the results alone.
+                alarm_description="An answer was withheld today: its rewrite still had a number that was in no query result",
+                metric=_metric("WithheldAnswers", "agent", period=Duration.days(1)),
+                threshold=1, evaluation_periods=1,
+                comparison_operator=cw.ComparisonOperator.GREATER_THAN_OR_EQUAL_TO_THRESHOLD,
+                treat_missing_data=cw.TreatMissingData.NOT_BREACHING,
+            ),
         ]
         for alarm in alarms:
             alarm.add_alarm_action(cw_actions.SnsAction(self.topic))

@@ -75,7 +75,7 @@ def _probe_rows() -> dict[str, tuple[str, dict]]:
         "QUERY_LOG": (_QUERY_LOG_INSERT, {
             "log_id": str(uuid.uuid4()), "session_id": MARKER, "user_id": MARKER, "asked_at": now,
             "nl_query": "privilege probe, rolled back", "generated_sql": None, "row_count": 0,
-            "tool_name": MARKER, "status": "probe", "latency_ms": 0,
+            "tool_name": MARKER, "status": "probe", "latency_ms": 0, "query_role": None,
         }),
         "FEEDBACK": (_FEEDBACK_INSERT, {
             "feedback_id": str(uuid.uuid4()), "session_id": MARKER, "message_id": None, "user_id": MARKER,

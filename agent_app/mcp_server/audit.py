@@ -36,10 +36,10 @@ def stderr_audit_log():
 _QUERY_LOG_INSERT = """
 INSERT INTO CITYPULSE_AUDIT.QUERY_LOG
     (log_id, session_id, user_id, asked_at, nl_query, generated_sql,
-     row_count, tool_name, status, latency_ms)
+     row_count, tool_name, status, latency_ms, query_role)
 VALUES
     (:log_id, :session_id, :user_id, :asked_at, :nl_query, :generated_sql,
-     :row_count, :tool_name, :status, :latency_ms)
+     :row_count, :tool_name, :status, :latency_ms, :query_role)
 """
 
 
@@ -111,6 +111,9 @@ def warehouse_audit_log(engine, pool=None, on_error: T.Callable[[Exception], Non
             "tool_name": "warehouse_query",
             "status": str(record.get("status", "unknown")),
             "latency_ms": int(float(record.get("seconds") or 0) * 1000),
+            # The warehouse role the query ran as: with tenant scoping on,
+            # which tenant's rows it could see. None is the connection's own.
+            "query_role": record.get("query_role"),
         }
         return pool.submit(insert, row)
 

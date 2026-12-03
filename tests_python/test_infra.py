@@ -244,9 +244,9 @@ def test_vercelignore_is_an_allow_list_without_secrets_or_the_seed():
     assert not allowed & {".env", "dataset", "infra", "tmp"}
 
 
-def test_dashboard_and_seven_alarms(templates):
+def test_dashboard_and_nine_alarms(templates):
     templates["O"].resource_count_is("AWS::CloudWatch::Dashboard", 1)
-    templates["O"].resource_count_is("AWS::CloudWatch::Alarm", 7)
+    templates["O"].resource_count_is("AWS::CloudWatch::Alarm", 9)
     body = json.dumps(templates["O"].to_json())
     for widget in ("1. Warehouse queries", "2. Tool error rate", "3. Latency", "4. Tokens", "5. Cold starts", "6. Questions per day", "7. Canary"):
         assert widget in body
@@ -262,7 +262,7 @@ def test_dashboard_and_seven_alarms(templates):
         "Dimensions": [{"Name": "Component", "Value": "canary"}],
     }))
     alarms = templates["O"].find_resources("AWS::CloudWatch::Alarm").values()
-    assert sorted(a["Properties"]["TreatMissingData"] for a in alarms) == ["breaching"] + ["notBreaching"] * 6
+    assert sorted(a["Properties"]["TreatMissingData"] for a in alarms) == ["breaching"] + ["notBreaching"] * 8
     # Each of them tells the topic.
     assert all(len(a["Properties"]["AlarmActions"]) == 1 for a in alarms)
     # One audit row that could not be written is one too many to stay quiet about.
@@ -270,6 +270,16 @@ def test_dashboard_and_seven_alarms(templates):
         "MetricName": "AuditWriteFailures", "Threshold": 1, "ComparisonOperator": "GreaterThanOrEqualToThreshold",
         "Dimensions": [{"Name": "Component", "Value": "mcp"}],
     }))
+    # Nor is one answer written again for its numbers, or one withheld, in a
+    # day: both under the names the agent counts them by.
+    counted = (Path(__file__).resolve().parents[1] / "agent_app" / "agentcore_app.py").read_text(encoding="utf-8")
+    for name in ("NumberCheckRetries", "WithheldAnswers"):
+        assert f'm.put("{name}"' in counted
+        templates["O"].has_resource_properties("AWS::CloudWatch::Alarm", Match.object_like({
+            "MetricName": name, "Statistic": "Sum", "Period": 24 * 3600, "EvaluationPeriods": 1,
+            "Threshold": 1, "ComparisonOperator": "GreaterThanOrEqualToThreshold",
+            "TreatMissingData": "notBreaching", "Dimensions": [{"Name": "Component", "Value": "agent"}],
+        }))
 
 
 def test_alarms_are_mailed_to_a_stated_address_or_stated_as_off(templates):
@@ -294,7 +304,7 @@ def test_alarms_are_mailed_to_a_stated_address_or_stated_as_off(templates):
         assert not wrong or wrong not in str(e.value)
     quiet = Template.from_stack(ObservabilityStack(app, "O2", alarm_email="off", env=env))
     quiet.resource_count_is("AWS::SNS::Subscription", 0)
-    quiet.resource_count_is("AWS::CloudWatch::Alarm", 7)
+    quiet.resource_count_is("AWS::CloudWatch::Alarm", 9)
 
     root = Path(__file__).resolve().parents[1]
     entry = (root / "infra" / "app.py").read_text()

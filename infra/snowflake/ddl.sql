@@ -269,5 +269,6 @@ CREATE TABLE CITYPULSE_AUDIT.QUERY_LOG (
     row_count NUMBER(38,0),                 -- count only, no values
     tool_name VARCHAR NOT NULL,
     status VARCHAR NOT NULL,                -- ok, sql_error, timeout, empty, blocked
-    latency_ms NUMBER(38,0)
+    latency_ms NUMBER(38,0),
+    query_role VARCHAR                      -- the role the query ran as; NULL is the connection's own
 );

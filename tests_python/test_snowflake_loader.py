@@ -235,7 +235,7 @@ class TestSecure:
         cur = self.secure(monkeypatch, writer_exists=True)
         (created,) = cur.matching("CITYPULSE_AUDIT.QUERY_LOG (")
         assert created.startswith("CREATE TABLE IF NOT EXISTS CITYPULSE_AUDIT.QUERY_LOG (")
-        assert "nl_query" in created and "generated_sql" in created
+        assert "nl_query" in created and "generated_sql" in created and "query_role VARCHAR" in created
         assert cur.matching("CREATE OR REPLACE TABLE") == []
         # Before anything is granted on it.
         assert cur.statements.index(created) < cur.statements.index(cur.on_audit_tables()[0])
