@@ -501,8 +501,157 @@ def test_what_is_left_of_a_share_is_its_other_side():
     # A column whose name says no side leaves both, as before.
     plain = [query([[0.25]], sql="SELECT AVG(flag) FROM widget", columns=["share"])]
     assert unverified_numbers("Three quarters of the widgets were late.", plain) == []
-    # In another language the side is not read.
-    assert unverified_numbers("Die meisten Widgets kamen pünktlich, drei Viertel.", late) == []
+    # What was breached or missed is the side, in the plural as well.
+    assert unverified_numbers("Most widgets missed deadlines.", late) == ["Most"]
+    assert unverified_numbers("Three quarters of the widgets breached SLAs.", late) == ["Three quarters"]
+    assert unverified_numbers("Most widgets missed their targets.", late) == ["Most"]
+    assert unverified_numbers("A quarter of the widgets missed deadlines.", late) == []
+    assert unverified_numbers("Most widgets met targets.", late) == []
+    # Unless they are the things counted: "most missed deadlines were at east".
+    missed = [query([["north", 300], ["south", 200], ["east", 900]], columns=["plant", "late_widgets"])]
+    assert unverified_numbers("Most missed deadlines were at east.", missed) == []
+    assert unverified_numbers("Most missed deadlines were at south.", missed) == ["Most"]
+
+
+def test_the_side_of_a_share_is_read_from_the_query_where_its_name_does_not_say():
+    """
+    A column called "pct" says no side; the expression the query gives that
+    name to does. A sentence is held to it the same way.
+    """
+    said = ("Most widgets shipped late.", "A quarter of the widgets were late.", "Three quarters were on time.")
+    for sql in (
+        "SELECT COUNT_IF(late) / COUNT(*) AS pct FROM widget",
+        "SELECT DIV0(SUM(IFF(status = 'late', 1, 0)), COUNT(*)) AS pct FROM widget",
+        "SELECT AVG(CASE WHEN breach_id IS NOT NULL THEN 1 ELSE 0 END) AS pct FROM widget",
+        # Through a name the query made itself: a CTE's, a subquery's.
+        "WITH flagged AS (SELECT late AS flag FROM widget) SELECT AVG(flag::int) AS pct FROM flagged",
+        "SELECT late_n / NULLIF(n, 0) AS pct FROM (SELECT COUNT_IF(late) AS late_n, COUNT(*) AS n FROM widget)",
+    ):
+        results = [query([[0.25]], sql=sql, columns=["PCT"])]
+        assert [unverified_numbers(text, results) for text in said] == [["Most"], [], []], sql
+    # A share out of a hundred; the 100 the query multiplies by is no share of anything.
+    sql = "SELECT ROUND(100.0 * SUM(CASE WHEN status = 'late' THEN 1 ELSE 0 END) / NULLIF(COUNT(*), 0), 1) AS share FROM widget"
+    percent = [query([[25.0]], sql=sql, columns=["SHARE"])]
+    assert unverified_numbers("Most widgets shipped late.", percent) == ["Most"]
+    assert unverified_numbers("A quarter of the widgets were late.", percent) == []
+    assert unverified_numbers("Most widgets shipped on time.", percent) == []
+    # Counts as well: 250 of 1,000.
+    sql = "SELECT COUNT(*) AS total, COUNT_IF(status = 'late') AS n FROM widget"
+    counts = [query([[1000, 250]], sql=sql, columns=["TOTAL", "N"])]
+    assert unverified_numbers("Three quarters of the widgets were late.", counts) == ["Three quarters"]
+    assert unverified_numbers("A quarter of the widgets were late.", counts) == []
+    assert unverified_numbers("Three quarters of the widgets were on time.", counts) == []
+    # An expression that turns the side round, or says none, or cannot be read,
+    # leaves both sides, as a name that says none does.
+    for sql in (
+        "SELECT 1 - AVG(late::int) AS pct FROM widget",
+        "SELECT AVG(IFF(NOT late, 1, 0)) AS pct FROM widget",
+        "SELECT AVG(IFF(late, 0, 1)) AS pct FROM widget",
+        "SELECT COUNT_IF(status <> 'late') / COUNT(*) AS pct FROM widget",
+        "SELECT AVG(IFF(late = FALSE, 1, 0)) AS pct FROM widget",
+        "SELECT AVG(IFF(breach_id IS NULL, 1, 0)) AS pct FROM widget",
+        "SELECT AVG(IFF(shipped_at > due_at, 1, 0)) AS pct FROM widget",
+        "SELECT AVG(flag) AS pct FROM widget",
+        "SELECT AVG(late::int) AS pct FROM widget UNION ALL SELECT AVG(on_time::int) FROM widget",
+        "SELEC late ((",
+    ):
+        results = [query([[0.75]], sql=sql, columns=["PCT"])]
+        assert unverified_numbers("Most widgets shipped late.", results) == [], sql
+        assert unverified_numbers("Most widgets shipped on time.", results) == [], sql
+
+
+def test_the_side_of_a_share_is_read_in_the_languages_the_notice_is_written_in():
+    late = [query([[1000, 0.25]], sql="SELECT COUNT(*), AVG(late) FROM ticket", columns=["tickets", "late_share"])]
+    for text, flagged in (
+        ("Die Mehrheit der Tickets wurde verspätet geschlossen.", ["Mehrheit"]),
+        ("Drei Viertel der Tickets waren verspätet.", ["Drei Viertel"]),
+        ("Die Mehrheit der Tickets hat die Frist überschritten.", ["Mehrheit"]),
+        ("La majorité des tickets sont en retard.", ["majorité"]),
+        ("Les trois quarts des tickets ont dépassé le délai.", ["trois quarts"]),
+        ("La mayoría de los tickets llegaron tarde.", ["mayoría"]),
+        ("Tres cuartas partes de los tickets se cerraron con retraso.", ["Tres cuartas partes"]),
+        ("大多数工单逾期。", ["大多数"]),
+        ("四分之三的工单超时关闭。", ["四分之三"]),
+    ):
+        assert unverified_numbers(text, late) == flagged, text
+    for text in (
+        # The share itself.
+        "Ein Viertel der Tickets war verspätet.",
+        "Un quart des tickets sont en retard.",
+        "Una cuarta parte de los tickets llegaron tarde.",
+        "四分之一的工单逾期。",
+        # The other side, in its own words or by a denial.
+        "Die Mehrheit der Tickets wurde pünktlich geschlossen.",
+        "Die Mehrheit der Tickets war nicht verspätet.",
+        "Die meisten Tickets kamen pünktlich, drei Viertel.",
+        "La majorité des tickets sont fermés à temps.",
+        "La majorité des tickets ne sont pas en retard.",
+        "La mayoría de los tickets llegaron a tiempo.",
+        "La mayoría de los tickets no llegaron tarde.",
+        "大多数工单按时关闭。",
+        "大多数工单没有逾期。",
+        # A side said of the things counted is not said of the share.
+        "Drei Viertel der verspäteten Tickets wurden eskaliert.",
+        "四分之三的逾期工单已升级。",
+    ):
+        assert unverified_numbers(text, late) == [], text
+
+
+def test_a_side_said_of_no_row_is_held_to_all_the_rows_together():
+    """
+    Of three plants with late rates of 31%, 12% and 74%, "most repairs were
+    late" names no plant: it used to pass because one row bears it out. It is
+    now said of the plants together, where 42% were late.
+    """
+    columns = ["plant", "closed_repairs", "late_rate"]
+    rows = [["north", 5200, 0.31], ["south", 1900, 0.12], ["east", 3683, 0.74]]
+    plants = [query(rows, columns=columns)]
+    table = "| plant | late_rate |\n| --- | --- |\n| north | 0.31 |\n| south | 0.12 |\n| east | 0.74 |\n\n"
+    for text, flagged in (
+        ("Most repairs were late.", ["Most"]),
+        ("Three quarters of the repairs were late.", ["Three quarters"]),
+        ("Across plants, most repairs were late.", ["most"]),
+        # The rows are plants, so a stretch of time picks none of them.
+        ("Since January, most repairs were late.", ["most"]),
+        # The sentence before names a row: this one is held to it.
+        ("South stands out. Most repairs were late.", ["Most"]),
+        # A row of a table the answer prints is not a sentence that names it.
+        (table + "Most repairs were late.", ["Most"]),
+    ):
+        assert unverified_numbers(text, plants) == flagged, text
+    for text in (
+        "Most repairs were on time.",
+        "Overall, about two in five repairs were late.",
+        "East stands out. Most repairs were late there.",
+        "East stands out. Three quarters of the repairs were late.",
+        # A sentence that points at a row, or is about the rows, is read as before.
+        "Most repairs at the worst plant were late.",
+        "In one plant, most repairs were late.",
+        "Most of east's repairs were late.",
+        "Most plants kept late repairs rare.",
+    ):
+        assert unverified_numbers(text, plants) == [], text
+    # Counts with their whole beside them: 4,565 late of 10,783.
+    counted = [query([["north", 5200, 1612], ["south", 1900, 228], ["east", 3683, 2725]], columns=["plant", "closed_repairs", "late_repairs"])]
+    assert unverified_numbers("Most repairs were late.", counted) == ["Most"]
+    assert unverified_numbers("Most repairs were on time.", counted) == []
+    assert unverified_numbers("Most late repairs were at east.", counted) == []
+    # A row that is the total of the others is the answer by itself.
+    rollup = [query([*rows, ["all", 10783, 0.423]], columns=columns)]
+    assert unverified_numbers("Most repairs were late.", rollup) == ["Most"]
+    assert unverified_numbers("About two in five repairs were late overall.", rollup) == []
+    # True of every row is true of them together.
+    everywhere = [query([["north", 0.61], ["south", 0.58], ["east", 0.74]], columns=["plant", "late_rate"])]
+    assert unverified_numbers("Most repairs were late.", everywhere) == []
+    assert unverified_numbers("Most repairs were on time.", everywhere) == ["Most"]
+    # Rows that are months: a word for a stretch of time picks one of them.
+    months = [query([["2026-01-01", 900, 0.2], ["2026-02-01", 950, 0.22], ["2026-03-01", 1000, 0.61]], columns=["month", "closed_repairs", "late_rate"])]
+    assert unverified_numbers("Most repairs were late in March.", months) == []
+    assert unverified_numbers("Most repairs were late last month.", months) == []
+    assert unverified_numbers("Most repairs were late.", months) == ["Most"]
+    # A result that did not come back whole says nothing of all its rows.
+    name, output = plants[0]
+    assert unverified_numbers("Most repairs were late.", [(name, {**output, "row_count": 40})]) == []
 
 
 def test_words_that_only_look_like_one_in_four_or_most_are_not_one():
