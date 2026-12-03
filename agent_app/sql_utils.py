@@ -99,6 +99,35 @@ class QueryRows:
     #: The warehouse would run nothing, whatever the query said: suspended
     #: by its resource monitor, none to run on. Running it again will not help.
     unavailable: bool = False
+    #: The database's own code for the failure, where it gave one: Snowflake's
+    #: number as it prints it ("090073"), PostgreSQL's SQLSTATE.
+    code: str | None = None
+
+    @property
+    def failure(self) -> str | None:
+        """
+        What failed and the database's code, for a log or a report anyone
+        may read (a CI run's, an eval's): "warehouse unavailable, 090073".
+        ``error`` is the database's sentence, which names the warehouse, the
+        role or the object it failed on.
+        """
+        if self.error is None:
+            return None
+        if self.unavailable:
+            kind = "warehouse unavailable"
+        elif self.timed_out:
+            kind = "timed out"
+        else:
+            kind = "connection failed" if self.transient else "query failed"
+        return f"{kind}, {self.code}" if self.code else kind
+
+
+def _code(dialect: str, orig: T.Any) -> str | None:
+    """The database's own code for a failure: see ``QueryRows.code``."""
+    code = getattr(orig, "errno" if dialect == "snowflake" else "pgcode", None)
+    if isinstance(code, int) and not isinstance(code, bool) and code > 0:
+        return f"{code:06d}"
+    return code if isinstance(code, str) and re.fullmatch(r"[0-9A-Z]{5}", code) else None
 
 
 #: Snowflake's codes for a statement it would not run on any warehouse:
@@ -183,7 +212,8 @@ def fetch_rows(
         conn = engine.connect()
     except sa_exc.OperationalError as e:
         # Never reached the database: nothing about the query is wrong.
-        return QueryRows([], [], False, error=e._message(), transient=True)
+        orig = getattr(e, "orig", None)
+        return QueryRows([], [], False, error=e._message(), transient=True, code=_code(engine.dialect.name, orig))
     with conn:
         try:
             for statement in before:
@@ -223,6 +253,7 @@ def fetch_rows(
             return QueryRows(
                 [], [], False, error=message, timed_out=timed_out, transient=transient,
                 unavailable=not timed_out and _warehouse_unavailable(dialect, orig, message),
+                code=_code(dialect, orig),
             )
         except Exception as e:  # pragma: no cover
             return QueryRows([], [], False, error=str(e))

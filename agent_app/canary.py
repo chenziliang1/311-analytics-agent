@@ -153,7 +153,8 @@ def _figures(engine, registry: SemanticRegistry, dialect: str, case: CanaryCase,
     compiled = compile_metric(registry, case.metric, case.time_window, [case.dimension] if case.dimension else [])
     result = fetch_rows(engine, transpile_sql(compiled.sql, dialect), 500, timeout_seconds=120, **(run_as or {}))
     if result.error:
-        raise RuntimeError(f"reference query failed: {result.error}")
+        # Into a public run's log: what failed, not the database's sentence.
+        raise RuntimeError(f"reference query failed: {result.failure}")
     value = result.columns.index(case.metric)
     group = result.columns.index(case.dimension) if case.dimension else None
     return {

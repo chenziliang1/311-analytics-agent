@@ -100,6 +100,18 @@ PLAIN = CanaryCase("C01", "breach rate?", "sla_breach_rate", "trailing_12m", Non
 BY_TIER = CanaryCase("C02", "by tier?", "sla_breach_rate", "trailing_12m", "size_tier")
 
 
+def test_a_reference_query_that_fails_says_what_failed_and_not_what_the_database_said(registry, monkeypatch):
+    """The canary's log is a public run's: the database's sentence names the warehouse and its resource monitor."""
+    from agent_app import canary, sql_utils
+
+    said = "090073 (22000): Warehouse 'SHOP_WH' cannot be resumed because resource monitor 'SHOP_CAP' has exceeded its quota."
+    failed = sql_utils.QueryRows([], [], False, error=said, unavailable=True, code="090073")
+    monkeypatch.setattr(sql_utils, "fetch_rows", lambda *args, **kwargs: failed)
+    with pytest.raises(RuntimeError) as raised:
+        canary._figures(None, registry, "snowflake", PLAIN, None)
+    assert str(raised.value) == "reference query failed: warehouse unavailable, 090073"
+
+
 def asks(*answers):
     replies = iter(answers)
     return lambda question: (next(replies), 1.5)

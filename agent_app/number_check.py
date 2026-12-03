@@ -40,9 +40,12 @@ Either way the turn's metrics count it, so a rise shows on the dashboard.
 
 What this does not do: check that the arithmetic was the right arithmetic, or
 that the words around a number are true beyond those two cases. A wrong label
-on a right number passes, and so does the wrong side of a share ("most were
-late" of a late rate of 25%: the 75% that were not is one step away); that is
-the judge's to catch, in the eval. Nor can it tell a number the user stated
+on a right number passes; that is the judge's to catch, in the eval. The wrong
+side of a share ("most were late" of a ``late_rate`` of 0.25) is held back
+where the column's name says the side, or the expression the query gives that
+name to does, in the five languages of the notice. It passes where neither
+does (``AVG(flag) AS share``, ``closed_at > due_at``, a ``UNION``): the 75%
+that were not late is one step away. Nor can it tell a number the user stated
 and the answer repeats as a finding from one the answer repeats to correct:
 both are the user's number, so both pass, and the rule against the first is
 the prompt's.
@@ -252,7 +255,7 @@ def unverified_numbers(
         row_count = int(output["row_count"]) if _number(output.get("row_count")) is not None else None
         if row_count is not None:
             row_counts.append(row_count)
-        tables.append(Table(list(output.get("columns") or []), rows, row_count))
+        tables.append(Table(list(output.get("columns") or []), rows, row_count, str(output.get("sql") or "")))
         totals += result_totals(output)
         settings += result_parameters(output)
     values = [*cells, *row_counts]

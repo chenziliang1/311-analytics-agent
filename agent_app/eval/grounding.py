@@ -33,6 +33,9 @@ import math
 import re
 import typing as T
 
+import sqlglot
+from sqlglot import exp
+
 from .matching import as_number
 
 # Thousands separators inside a number, never a comma after it: "987, then"
@@ -505,6 +508,11 @@ _MOST_COUNTED = re.compile(
     r"(?![\w'’-]*(?:ly|ed|ing|ous|ive|ful|ent|ant|al|ic|able|ible)\b)[a-z]",
     re.I,
 )
+#: Or what most of them did, or which of them most are: "most breached SLA",
+#: "most closed requests were on time".
+_MOST_DID = re.compile(
+    r"\s+(?:breached|missed|violated|closed|resolved|completed|reopened|escalated|misrouted|misclassified)\b", re.I
+)
 #: "a quarter of 2026" is three months, and "a quarter of a million" is a number.
 _OF_A_PERIOD = re.compile(
     r"\s+of\s+(?:(?:(?:the|a|this|last|that|each|next)\s+)?(?:(?:fiscal|calendar)\s+)?(?:year|fy|19\d\d|20\d\d)"
@@ -561,6 +569,8 @@ class _Claim:
     quantifier: bool = False
     #: Where it stands in the text it was read from.
     span: tuple[int, int] = dataclasses.field(default=(0, 0), compare=False)
+    #: The language it was read in, where that is not English: "de", "fr", "es", "zh".
+    tongue: str = dataclasses.field(default="", compare=False)
 
     def said_in(self, text: str) -> bool:
         """Whether ``text`` uses the word itself: "is it more than half?" makes "half" the user's."""
@@ -615,7 +625,9 @@ def _worded(text: str) -> T.Iterator[_Claim]:
             if _OF.match(text, match.end()):
                 if _MOST_OF_A_WHILE.match(text, match.end()):
                     continue
-            elif not (_CLAUSE_START.search(text, 0, match.start()) and _MOST_COUNTED.match(text, match.end())):
+            elif not _CLAUSE_START.search(text, 0, match.start()) or not (
+                _MOST_COUNTED.match(text, match.end()) or _MOST_DID.match(text, match.end())
+            ):
                 continue
             value, said, own_side, plurality, quantifier = 0.5, _SAID["most"], "up", True, True
         elif match["part"]:
@@ -887,6 +899,7 @@ _CHINESE = _tongue(
 )
 
 _TONGUES = (_GERMAN, _FRENCH, _SPANISH, _CHINESE)
+_TONGUE_NAMES = ("de", "fr", "es", "zh")
 
 
 def _worded_elsewhere(text: str) -> T.Iterator[_Claim]:
@@ -896,12 +909,12 @@ def _worded_elsewhere(text: str) -> T.Iterator[_Claim]:
     them says "die Hälfte" or "两倍" where an English one says "half" or
     "twice", and states as much.
     """
-    for tongue in _TONGUES:
+    for name, tongue in zip(_TONGUE_NAMES, _TONGUES):
         for pattern, phrase in tongue.phrases:
             for match in pattern.finditer(text):
                 claim = _phrase_claim(tongue, phrase, match, text)
                 if claim is not None:
-                    yield claim
+                    yield dataclasses.replace(claim, tongue=name)
 
 
 def _phrase_claim(tongue: _Tongue, phrase: _Phrase, match: re.Match, text: str) -> _Claim | None:
@@ -971,6 +984,8 @@ class Table:
     rows: T.Sequence[T.Sequence[T.Any]] = ()
     #: How many rows the query said it has; the rows given, when it did not.
     row_count: int | None = None
+    #: The query, where it is known: what a column called "pct" is the share of.
+    sql: str = ""
 
 
 #: How many of a result's rows are looked at one by one. A column's total is
@@ -1005,6 +1020,410 @@ def _measure(cell: T.Any) -> float | None:
     if isinstance(cell, str) and "." in cell:
         return as_number(cell)
     return None
+
+
+#: What a column is the share or the count of, where its name says, and how
+#: a sentence says the same thing: the side of a share it is about. Late and
+#: on time, open and closed, wrong and right are the two sides of one thing
+#: (-1 and 1); the others have the one.
+_SIDES: tuple[tuple[str, int, re.Pattern], ...] = tuple(
+    (family, side, re.compile(rf"\b(?:{words})\b", re.I))
+    for family, side, words in (
+        ("on time", -1, r"breach\w*|late|overdue|miss(?:ed|es|ing)?|violat\w*"),
+        (
+            "on time",
+            1,
+            r"on[ -]time|in time|timely|within (?:the |their |its |an? )?(?:sla\w*|targets?|deadlines?|standards?)|met|meets?|"
+            r"meeting|complian\w*|complied",
+        ),
+        ("closed", -1, r"open|unresolved|pending|outstanding"),
+        ("closed", 1, r"closed|resolved|completed"),
+        ("right", -1, r"inaccura\w*|incorrect\w*|wrong\w*|errors?|misclassif\w*|mislabel\w*"),
+        ("right", 1, r"accura\w*|correct\w*"),
+        ("reopened", 1, r"re-?open\w*"),
+        ("escalated", 1, r"escalat\w*"),
+        ("misrouted", 1, r"mis-?rout\w*"),
+        ("repeat", 1, r"repeat\w*"),
+        ("duplicate", 1, r"duplicat\w*"),
+    )
+)
+#: A side said of the things counted and not of the share: the "late" of
+#: "three quarters of late requests stayed closed" (a word before a plural),
+#: and the "reopens" of "most reopens came within a month".
+_SAID_OF_THE_THINGS = re.compile(r"[\w-]+\s+(?:service\s+)?[\w-]+(?<!s)s\b", re.I)
+_THE_THINGS_NEXT = re.compile(r"\s*(?:of\s+)?(?:(?:the|all|these|those|its|their)\s+)*[\w-]+(?<!s)s\b", re.I)
+#: What a request is held to. In the plural after what was done to it, it is
+#: still that ("breached SLAs", "missed targets") and not the things counted,
+#: unless the two stand where the things are said and a verb follows them
+#: ("most missed deadlines were in Parks").
+_HELD_TO = r"slas|targets|deadlines|standards|commitments|goals|windows|thresholds|timelines|limits"
+_DONE_TO_THEM = re.compile(rf"(?:breach\w*|miss(?:ed|es|ing)?|met|meets?|meeting|violat\w*)\s+(?:{_HELD_TO})$", re.I)
+_THE_THINGS_DONE_TO = re.compile(
+    rf"\s*(?:of\s+)?(?:(?:the|all|these|those|its|their)\s+)*[\w-]+\s+(?:{_HELD_TO})"
+    r"(?=\s+(?:were|are|was|is|came|come|occurred|happened|fell|fall|belong\w*|involv\w*|had|have)\b)",
+    re.I,
+)
+#: Words that turn a side into the other one, or to what is left of it.
+_TURNED = re.compile(
+    r"\b(?:not|no|non|never|without|none|neither|nor|cannot|fail\w*|lack\w*|rest|remainder|remaining|instead|rather|"
+    r"except\w*|exclud\w*|avoid\w*|escap\w*|free|clear|beat|before|under|below|inside|short)\b|n['’]t\b",
+    re.I,
+)
+#: Where the part of a sentence that a share is said in ends.
+_CLAUSE_ENDS = re.compile(r"[,;:()—–]|\s-\s|\b(?:so|while|whereas|but|and|which|meaning|versus|vs|against|compared)\b", re.I)
+
+
+#: Words by which a sentence that names no row is still about one of them
+#: or about some of them: "the worst department", "in one city". What it
+#: says of a side is then not held to all the rows together.
+_POINTS_AT_A_ROW = re.compile(
+    r"\b(?:some|certain|several|few|couple|worst|best|top|bottom|highest|lowest|leading|largest|smallest|biggest|"
+    r"outliers?|exceptions?|another|others?|each|every|both|there|here|its|latter|former|elsewhere|where|whose|"
+    r"single|particular|specific|individual|respective\w*)\b"
+    r"|\b(?:one|two|three|four|five)\s+(?!in\b|out\b|of\b|thirds?\b|quarters?\b|fifths?\b|half\b)[a-z]",
+    re.I,
+)
+#: The same of rows that are stretches of time: "last month", "in March".
+_POINTS_AT_A_TIME = re.compile(
+    r"\b(?:january|february|march|april|june|july|august|september|october|november|december|last|latest|"
+    r"recent\w*|past|previous|earlier|during|since|weeks?|weekly|months?|monthly|quarters?|quarterly|years?|yearly|"
+    r"spring|summer|autumn|winter|q[1-4]|(?:19|20)\d\d)\b",
+    re.I,
+)
+#: How a column of such rows is named, and how one of them is written.
+_TIME_LABEL = frozenset("date day week month quarter year period time season".split())
+_A_TIME = re.compile(r"\s*(?:19|20)\d\d(?:\s*$|[-/ ]?(?:\d{1,2}|q[1-4]|w\d{1,2})\b)", re.I)
+#: And words by which it is about all of them, whatever the rows are called.
+_OVER_THEM_ALL = re.compile(
+    r"\b(?:overall|altogether|combined|citywide|statewide|in total|in all|across|as a whole|taken together)\b", re.I
+)
+
+
+def _found(text: str, sides: tuple = _SIDES) -> set[tuple[str, int]]:
+    return {(family, side) for family, side, said in sides if said.search(text)}
+
+
+def _settled(found: set[tuple[str, int]]) -> set[tuple[str, int]]:
+    # Both sides of one thing in a breath do not say which is meant.
+    return {(family, side) for family, side in found if (family, -side) not in found}
+
+
+def _sides(text: str) -> set[tuple[str, int]]:
+    return _settled(_found(text))
+
+
+def _said_of_a_share(said: set[tuple[str, int]]) -> set[tuple[str, int]]:
+    # "Closed late" is late: what was on time or not is a closed request already.
+    return said - {("closed", 1)} if any(family == "on time" for family, _ in said) else said
+
+
+@dataclasses.dataclass(frozen=True)
+class _SideTongue:
+    """How one language other than English says which side of a share a sentence is about."""
+
+    sides: tuple[tuple[str, int, re.Pattern], ...]
+    turned: re.Pattern
+    clause_ends: re.Pattern
+    #: As :data:`_POINTS_AT_A_ROW` and :data:`_POINTS_AT_A_TIME`.
+    points: re.Pattern
+    times: re.Pattern
+    #: What stands between a share and its side where the side is said of
+    #: the share: "waren", "ont été", "se", or a verb that is the side
+    #: ("überschritten"). None where nothing has to (Chinese).
+    tells: re.Pattern | None = None
+    #: What follows a side that is said of the things counted ("offene
+    #: Anfragen", "已关闭的请求"), and what stands before one ("des demandes
+    #: ouvertes").
+    things_after: re.Pattern = re.compile(r"(?!)")
+    things_before: re.Pattern = re.compile(r"(?!)")
+
+
+def _side_tongue(
+    sides: dict, turned: str, clause_ends: str, points: str, times: str, tells: str = "", spaced: bool = True, **things
+):
+    # Words stand apart in three of the languages; in Chinese nothing does.
+    wrap = r"(?<![\w-])(?:{})(?![\w-])" if spaced else "(?:{})"
+    return _SideTongue(
+        tuple((family, side, re.compile(wrap.format(words), re.I)) for (family, side), words in sides.items()),
+        re.compile(turned, re.I),
+        re.compile(clause_ends, re.I),
+        re.compile(points, re.I),
+        re.compile(times, re.I),
+        re.compile(tells, re.I) if tells else None,
+        **things,
+    )
+
+
+_CLAUSE_MARKS = r"[,;:()—–]|\s-\s"
+#: The same sides as :data:`_SIDES`, as an answer in German, French, Spanish
+#: or Chinese says them. The columns keep their English names. A side is
+#: read only where it is said of the share, after it: "drei Viertel der
+#: Anfragen waren verspätet". Anything else leaves both sides, as before.
+_SIDE_TONGUES: dict[str, _SideTongue] = {
+    "de": _side_tongue(
+        {
+            ("on time", -1): r"verspätet\w*|zu\s+spät|überfällig\w*|überschr[ei]\w*|verletz\w*|verfehl\w*|versäum\w*|unpünktlich\w*",
+            ("on time", 1): (
+                r"pünktlich\w*|rechtzeitig\w*|fristgerecht\w*|termingerecht\w*|eingehalten|erfüll\w*|"
+                r"innerhalb\s+(?:der\s+|des\s+|ihrer\s+|seiner\s+)?(?:sla\w*|frist\w*|ziel\w*|vorgabe\w*)"
+            ),
+            ("closed", -1): r"offen(?:e[nrsm]?)?|ungelöst\w*|unerledigt\w*|ausstehend\w*|unbearbeitet\w*",
+            ("closed", 1): r"geschlossen\w*|abgeschlossen\w*|gelöst\w*|erledigt\w*|behoben\w*",
+            ("right", -1): r"falsch\w*|fehlerhaft\w*|inkorrekt\w*",
+            ("right", 1): r"richtig\w*|korrekt\w*",
+            ("reopened", 1): r"wieder\s?geöffnet\w*|wiedereröffnet\w*|erneut\s+geöffnet\w*",
+            ("escalated", 1): r"eskaliert\w*",
+            ("misrouted", 1): r"fehlgeleitet\w*",
+            ("duplicate", 1): r"duplikate?n?|dubletten?",
+        },
+        turned=(
+            r"\b(?:nicht|nie|niemals|kein\w*|ohne|weder|rest|restlich\w*|übrig\w*|stattdessen|außer|vermied\w*|"
+            r"vermeid\w*|vor|unter|unterhalb)\b"
+        ),
+        clause_ends=_CLAUSE_MARKS + r"|\b(?:und|aber|während|wohingegen|sodass|also|gegenüber|verglichen|sondern|jedoch|wobei)\b",
+        points=(
+            r"\b(?:(?:in|bei|für)\s+eine[rm]|eine[rs]?\s+der|einige[nrms]?|manche[nrms]?|mehrere[nr]?|schlechtest\w*|"
+            r"best\w*|höchst\w*|niedrigst\w*|größt\w*|kleinst\w*|schlimmst\w*|dort|hier|jeweils|jede[rmns]?|"
+            r"beide[nr]?|andere[nrms]?|dessen|deren|ausreißer\w*|ausnahme\w*)\b"
+        ),
+        times=r"\b(?:letzt\w*|zuletzt|seit|woche\w*|monat\w*|quartal\w*|jahr\w*|(?:19|20)\d\d)\b",
+        tells=(
+            r"\b(?:ist|sind|war|waren|wurde|wurden|wird|werden|hat|haben|hatte|hatten|bleibt|bleiben|blieb|blieben)\b"
+            r"|(?=\b(?:überschr|verletz|verfehl|versäum|erfüll)\w+)"
+        ),
+        # An adjective with its ending, before a noun: "offene Anfragen".
+        things_after=re.compile(r"(?<=[enrsm])\s+[A-ZÄÖÜ]"),
+    ),
+    "fr": _side_tongue(
+        {
+            ("on time", -1): r"en\s+retard|retard\w*|tardi\w*|dépass\w*|manqu\w*|hors\s+délais?|enfrei\w*|viol\w*|échu\w*",
+            ("on time", 1): r"à\s+temps|dans\s+les?\s+délais?|à\s+l['’]heure|ponctuel\w*|respect\w*|conform\w*",
+            ("closed", -1): r"ouvert\w*|en\s+attente|en\s+cours|en\s+suspens",
+            ("closed", 1): r"fermé\w*|clôtur\w*|résolu\w*|traité\w*|terminé\w*",
+            ("right", -1): r"incorrect\w*|erroné\w*",
+            ("right", 1): r"correct\w*",
+            ("reopened", 1): r"rouvert\w*|réouvert\w*",
+            ("escalated", 1): r"escalad\w*",
+            ("misrouted", 1): r"mal\s+(?:achemin|orient|aiguill)\w*",
+            ("duplicate", 1): r"doublons?",
+        },
+        turned=(
+            r"\b(?:ne|pas|non|jamais|sans|aucun\w*|ni|plutôt|sauf|hormis|avant|sous|évit\w*|échapp\w*|restant\w*)\b"
+            r"|\bn['’]|\b(?:le|du|au)\s+reste\b"
+        ),
+        clause_ends=_CLAUSE_MARKS + r"|\b(?:et|mais|tandis|alors|donc|contre|comparé\w*|car|soit)\b",
+        points=(
+            r"\b(?:(?:dans|pour|chez)\s+une?|l['’]une?\s+des|certain\w*|quelques|plusieurs|pire\w*|meilleur\w*|"
+            r"plus\s+(?:élevé|haut|bas|faible|grand|petit)\w*|chaque|chacun\w*|autres?|là|où|dont|exception\w*)\b"
+        ),
+        times=(
+            r"\b(?:derni[eè]r\w*|récen\w*|depuis|pendant|semaine\w*|mois|trimestre\w*|année\w*|ans?|(?:19|20)\d\d)\b"
+        ),
+        tells=(
+            r"\b(?:est|sont|était|étaient|été|fut|furent|sera|seront|restent|restaient|demeurent|a|ont|avait|avaient)\b"
+            r"|(?=\b(?:dépass|respect|manqu|enfrei|viol)\w+)"
+        ),
+        # An adjective after the noun it is said of: "ont des demandes ouvertes".
+        things_before=re.compile(
+            r"(?:\b(?:des|les|ces|ses|leurs|aux|plusieurs|quelques|de)\s+|\bd['’]|\d\s*)[\w'’-]+[sx]\s+$", re.I
+        ),
+    ),
+    "es": _side_tongue(
+        {
+            ("on time", -1): (
+                r"(?<!la\s)(?<!esta\s)tarde|con\s+retraso|retras\w*|atrasad\w*|vencid\w*|venci(?:ó|eron)|incumpl\w*|"
+                r"fuera\s+del?\s+plazo|super(?:ó|aron|an|a)\s+el\s+plazo|exced\w*|demorad\w*"
+            ),
+            ("on time", 1): r"a\s+tiempo|puntual\w*|dentro\s+del?\s+(?:plazo|sla\w*|objetivo)|cumpl\w*|en\s+plazo",
+            ("closed", -1): r"abiert\w*|pendientes?|en\s+curso",
+            ("closed", 1): r"cerrad\w*|cerr(?:ó|aron)|resuelt\w*|resolvi\w*|completad\w*|finalizad\w*",
+            ("right", -1): r"incorrect\w*|erróne\w*|equivocad\w*",
+            ("right", 1): r"correct\w*|acertad\w*",
+            ("reopened", 1): r"reabiert\w*|reabri\w*",
+            ("escalated", 1): r"escalad\w*|escal(?:ó|aron)",
+            ("misrouted", 1): r"mal\s+(?:dirigid|enrutad|asignad|derivad)\w*",
+            ("duplicate", 1): r"duplicad[oa]s?",
+        },
+        turned=r"\b(?:no|nunca|sin|ningun\w*|ni|tampoco|resto|restante\w*|demás|excepto|salvo|antes|bajo|evit\w*)\b",
+        clause_ends=_CLAUSE_MARKS + r"|\b(?:y|e|pero|mientras|aunque|así|frente|comparad\w*|sino)\b",
+        points=(
+            r"\b(?:(?:en|para)\s+un[ao]?|un[ao]\s+de\s+l[ao]s|algun\w*|ciert\w*|vari[ao]s|peor\w*|mejor\w*|"
+            r"más\s+(?:alt|baj|grande|pequeñ)\w*|cada|otr[ao]s?|allí|ahí|donde|cuy[ao]s?|excepci\w*)\b"
+        ),
+        times=r"\b(?:últim\w*|recient\w*|desde|durante|semana\w*|mes(?:es)?|trimestre\w*|años?|(?:19|20)\d\d)\b",
+        tells=(
+            r"\b(?:es|son|era|eran|fue|fueron|está|están|estaba|estaban|estuvo|estuvieron|sido|se|sigue|siguen|"
+            r"queda|quedan|quedó|quedaron|ha|han|había|habían)\b"
+            r"|(?=\b(?:incumpl|cumpl|super|venci|exced|lleg)\w+)"
+        ),
+        things_before=re.compile(
+            r"(?:\b(?:las|los|unas|unos|sus|estas|estos|esas|esos|varias|varios|algunas|algunos|muchas|muchos|de)\s+"
+            r"|\d\s*)[\wáéíóúñü-]+s\s+$",
+            re.I,
+        ),
+    ),
+    "zh": _side_tongue(
+        {
+            ("on time", -1): r"逾期|超时|超期|延误|违反|违约|超出了?(?:SLA|时限|期限|目标)",
+            ("on time", 1): r"按时|准时|及时|如期|按期|达标|符合(?:SLA|时限|期限|目标|标准)|(?:SLA|时限|期限|目标)(?:之|以)?内",
+            ("closed", -1): r"待处理|处理中|待办|积压",
+            ("closed", 1): r"关闭|解决|完成|结案|办结",
+            ("right", -1): r"错误|误分类|分错|误判",
+            ("right", 1): r"正确|准确",
+            ("reopened", 1): r"重新打开|重开|再次打开|重新开启",
+            ("escalated", 1): r"升级",
+            ("misrouted", 1): r"错派|误派|派错",
+            ("duplicate", 1): r"重复",
+        },
+        turned=r"不|未|没|非|无|其余|剩余|剩下|余下|以外|除了|避免|之前|低于",
+        clause_ends=r"[,;:()—–，；：（）、]|而|但|所以|因此|其中|相比|同时",
+        points=r"某|有的|有些|个别|部分|最高|最低|最差|最好|最大|最小|排名|每个|各|该|那里|这里|例外|其他",
+        times=r"最近|上个?[周月]|去年|今年|本[周月]|季度|月份|(?:19|20)\d\d",
+        spaced=False,
+        things_after=re.compile(r"的|(?:服务)?(?:请求|工单|案件|投诉|事项|问题|个案|报修|诉求|记录)"),
+    ),
+}
+
+
+def _side_said(sentence: str, span: tuple[int, int], tongue: str = "") -> set[tuple[str, int]]:
+    """
+    Which side of a share the words around ``span`` say it is of: late, of
+    "most closed requests breached SLA". None where they deny it ("did not
+    breach"). In another language (``tongue``) only what follows the share
+    and its verb is read.
+    """
+    words = _SIDE_TONGUES.get(tongue)
+    clause_ends, turned = (words.clause_ends, words.turned) if words else (_CLAUSE_ENDS, _TURNED)
+    start = max((ends.end() for ends in clause_ends.finditer(sentence, 0, span[0])), default=0)
+    ends = clause_ends.search(sentence, span[1])
+    before, after = sentence[start : span[0]], sentence[span[1] : ends.start() if ends else len(sentence)]
+    if turned.search(before) or turned.search(after):
+        return set()
+    if words is None:
+        things = _THE_THINGS_DONE_TO.match(after) or _THE_THINGS_NEXT.match(after)
+        after = after[things.end() if things else 0 :]
+        return _said_of_a_share(
+            _sides(_SAID_OF_THE_THINGS.sub(lambda pair: pair[0] if _DONE_TO_THEM.match(pair[0]) else " ", f"{before} {after}"))
+        )
+    told = words.tells.search(after) if words.tells else None
+    if words.tells and not told:
+        return set()
+    after = after[told.start() if told else 0 :]
+    found = {
+        (family, side)
+        for family, side, said in words.sides
+        if any(
+            not words.things_after.match(after, match.end()) and not words.things_before.search(after, 0, match.start())
+            for match in said.finditer(after)
+        )
+    }
+    return _said_of_a_share(_settled(found))
+
+
+class _Turned(Exception):
+    """An expression counts the other side of what its words say, or may."""
+
+
+#: The dialect the warehouse's queries are written in.
+_SQL_DIALECT = "snowflake"
+#: The functions that leave what an expression counts as it is.
+_COUNTS = (exp.Sum, exp.Count, exp.CountIf, exp.Avg, exp.If, exp.Case, exp.Coalesce, exp.Nullif, exp.Round, exp.Cast)
+#: What turns it into the other side, and what says nothing of a side: a
+#: comparison of sizes ("closed_at > due_at"), a query inside the query.
+_TURNS = (exp.Not, exp.NEQ, exp.Is, exp.Sub, exp.Neg)
+_NOT_READ = (exp.GT, exp.GTE, exp.LT, exp.LTE, exp.Between, exp.Subquery, exp.Select)
+_SAYS_NO = frozenset(("0", "n", "no", "false", "f"))
+
+
+def _says_no(node: T.Any) -> bool:
+    if isinstance(node, exp.Boolean):
+        return not node.this
+    return isinstance(node, exp.Literal) and str(node.this).strip().lower() in _SAYS_NO
+
+
+def _is_number(node: T.Any, zero: bool) -> bool:
+    if not isinstance(node, exp.Literal) or node.is_string:
+        return False
+    number = as_number(str(node.this))
+    return number is not None and (number == 0) == zero
+
+
+def _counted(node: T.Any, defined: dict[str, list], seen: frozenset = frozenset()) -> set[tuple[str, int]]:
+    """
+    The sides the flags and the statuses of an expression say, as
+    :func:`_found` reads them: late, of ``COUNT_IF(is_late)`` and of
+    ``AVG(IFF(status = 'breached', 1, 0))``. Of a division the part's, and
+    not the whole's. A name the query itself defines is followed to what
+    defines it.
+
+    :raises _Turned: Where it counts what is not so ("NOT late", "1 - …",
+        "<> 'closed'", "THEN 0").
+    """
+    if node is None or isinstance(node, _NOT_READ):
+        return set()
+    if isinstance(node, exp.Not) and isinstance(node.this, exp.Is) and isinstance(node.this.expression, exp.Null):
+        # "breach_id IS NOT NULL": there is one.
+        return _counted(node.this.this, defined, seen)
+    if isinstance(node, _TURNS):
+        raise _Turned
+    if isinstance(node, exp.Column):
+        name = node.name.lower()
+        found = _found(_spoken(name))
+        if found or name in seen:
+            return found
+        readings = [
+            _counted(definition, defined, seen | {name})
+            for definition in defined.get(name, ())
+            if not (isinstance(definition, exp.Column) and definition.name.lower() == name)
+        ]
+        if any(reading != readings[0] for reading in readings):
+            raise _Turned
+        return readings[0] if readings else set()
+    if isinstance(node, exp.Literal):
+        return _found(_spoken(node.this)) if node.is_string else set()
+    if isinstance(node, exp.Div):
+        return _counted(node.this, defined, seen) - _counted(node.expression, defined, seen)
+    if isinstance(node, exp.If):
+        yes, no = node.args.get("true"), node.args.get("false")
+        if _is_number(yes, zero=True) and isinstance(no, exp.Div):
+            # DIV0, as it is parsed: nothing where the whole is nothing.
+            return _counted(no, defined, seen)
+        if _is_number(yes, zero=True) or _is_number(no, zero=False):
+            raise _Turned
+    if isinstance(node, exp.Case) and _is_number(node.args.get("default"), zero=False):
+        raise _Turned
+    if isinstance(node, exp.EQ) and (_says_no(node.this) or _says_no(node.expression)):
+        raise _Turned
+    if isinstance(node, exp.Window):
+        return _counted(node.this, defined, seen)
+    if isinstance(node, exp.Func) and not isinstance(node, _COUNTS):
+        return set()
+    return set().union(*(_counted(part, defined, seen) for part in node.iter_expressions()))
+
+
+def _defined_sides(sql: str) -> dict[str, set[tuple[str, int]]]:
+    """
+    Which side each column a query returns is of, by the expression that
+    defines it: ``COUNT_IF(is_late) / COUNT(*) AS pct`` is late whatever it
+    is called. Nothing for a query that cannot be read, or one that puts
+    several queries together, where a column is not one expression.
+    """
+    try:
+        tree = sqlglot.parse_one(sql, read=_SQL_DIALECT)
+        if tree is None or tree.find(exp.SetOperation):
+            return {}
+        defined: dict[str, list] = {}
+        for alias in tree.find_all(exp.Alias):
+            defined.setdefault(alias.alias.lower(), []).append(alias.this)
+        sides = {}
+        for name in defined:
+            try:
+                sides[name] = _settled(_counted(exp.column(name), defined))
+            except _Turned:
+                continue
+        return {name: said for name, said in sides.items() if said}
+    except Exception:  # A query this cannot read says nothing, and the check goes on as before.
+        return {}
 
 
 def _singular(word: str) -> str:
@@ -1044,6 +1463,42 @@ class _Shape:
         label_columns -= number_columns
         self.share_columns = {j for j in number_columns if _name_words(names[j]) & _SHARE_COLUMN}
         self.ratio_columns = {j for j in number_columns if _name_words(names[j]) & _RATIO_COLUMN}
+        #: Which side of what each column is, where its name says ("sla_breach_rate": late).
+        self.sides = {j: sides for j in number_columns for sides in [_sides(_spoken(names[j]))] if sides}
+        # Where the name says none ("pct", "share", "n"), what defines the column may.
+        unnamed = number_columns - self.sides.keys()
+        if unnamed and table.sql:
+            defined = _defined_sides(table.sql)
+            self.sides.update((j, defined[name]) for j in unnamed for name in [names[j].strip('"').lower()] if name in defined)
+        #: Whether every row of the result is here to be looked at.
+        self.complete = self.row_count <= len(rows) <= _TABLE_ROWS
+        self._measured = measured[:_TABLE_ROWS]
+        #: The columns that count things, and the ones that are a rate on
+        #: each row: named for one, or a fraction wherever there is a value.
+        self._counts = {
+            j
+            for j in number_columns - self.share_columns
+            if all(isinstance(row[j], int) for row, cells in zip(rows, measured) if j in cells)
+        }
+        self.rate_columns = self.share_columns | {
+            j for j in number_columns - self._counts if all(0 <= cells.get(j, 0) <= 1 for cells in measured)
+        }
+        #: The wholes a count of one side has beside it on every row: the
+        #: closed requests beside the breached ones.
+        self.beside = {
+            j: wholes
+            for j in self._counts & self.sides.keys()
+            for wholes in [
+                [
+                    of
+                    for of in self._counts - {j}
+                    if not self.sides.get(of, set()) & self.sides[j]
+                    and all(cells.get(of, 0) >= cells.get(j, 0) for cells in measured)
+                    and any(cells.get(of, 0) > cells.get(j, 0) for cells in measured)
+                ]
+            ]
+            if wholes
+        }
         #: What the rows are, by the last word of a label's column ("city",
         #: the "bucket" of "reopen_bucket"), and what is counted in them
         #: ("request", the "reopen" of "reopens").
@@ -1056,6 +1511,22 @@ class _Shape:
             for row in rows[:_TABLE_ROWS]
         ]
         self._labels = [[label for label in row if label] for row in labels]
+        self._row_labels = labels
+        #: Whether the rows are stretches of time: months, weeks, years.
+        self.timed = bool(self.label_words & _TIME_LABEL) or any(
+            _A_TIME.match(cell)
+            for row in rows[:_TABLE_ROWS]
+            for j, cell in enumerate(row)
+            if j in label_columns and isinstance(cell, str)
+        )
+        #: The words of the rows' labels: "pothole" points at the row of
+        #: "pothole repair" without naming it.
+        self.label_parts = (
+            {_singular(word) for row in self._labels for label in row for word in re.findall(r"[^\W\d_]{4,}", label)}
+            - self.measure_words
+            - self.label_words
+            - _NOT_A_THING
+        )
         self._patterns: list[tuple[int, re.Pattern]] | None = None
         #: What a cell of a column may be a share of: the column's total, or
         #: the one row that is the total of the others (a rollup, an "all" row).
@@ -1122,6 +1593,64 @@ class _Shape:
             for j, n in self.numbers[i].items():
                 yield i, j, n
 
+    def bears_out(self, said: set, j: int, of: int | None = None) -> tuple[bool, bool]:
+        """
+        Whether a share that column ``j`` is the part of (of column ``of``,
+        where it is of a column) may be what a sentence that says the side
+        ``said`` is about, and whether what is left of that share may be.
+        Both where it says none. Else a column named for that side is held
+        to the share itself, one named for the other side to what is left
+        of it, and no other column is what the sentence is about.
+        """
+        if not said:
+            return True, True
+        sides = self.sides.get(j, set()) - self.sides.get(of, set())
+        return bool(sides & said), any((family, -side) in said for family, side in sides)
+
+    def is_about(self, said: set, rates: bool = False) -> bool:
+        """
+        Whether a column here is of a side in ``said`` or of its other side.
+        With ``rates``, one that is a rate, or a count with its whole
+        beside it: what a share of that side is, row by row.
+        """
+        return any(
+            (family, side) in said or (family, -side) in said
+            for j, sides in self.sides.items()
+            if not rates or (j in self.rate_columns and j not in self.shared_out) or j in self.beside
+            for family, side in sides
+        )
+
+    def overall(self, j: int) -> list[tuple[float, ...]]:
+        """
+        What the rate in column ``j`` may be over all the rows together.
+        Each entry is one way to read it, and a share has to be borne out by
+        every value of a way: the rollup's rate, where a row is one; else
+        the lowest rate with the highest, between which it lies whatever
+        the rows weigh, the plain mean of the rates, and the rates weighted
+        by each count beside them that may be what they are rates of.
+        """
+        cells = {i: row[j] for i, row in enumerate(self._measured) if j in row}
+        if j not in self.rate_columns or j in self.shared_out or len(cells) < 2 or min(cells.values()) < 0:
+            return []
+        scale = next((scale for scale in (1.0, 100.0) if max(cells.values()) <= scale), None)
+        if scale is None:
+            return []
+        rates = {i: n / scale for i, n in cells.items()}
+        rollups = [i for i in rates if self._whole_row(self._row_labels, i)]
+        if rollups:
+            return [(rates[rollups[0]],)]
+        ways = [(min(rates.values()), max(rates.values())), (sum(rates.values()) / len(rates),)]
+        for of in self._counts - {j}:
+            weights = [self._measured[i].get(of, -1) for i in rates]
+            if self.sides.get(of, set()) & self.sides.get(j, set()) or min(weights) < 0 or not sum(weights):
+                continue
+            ways.append((sum(rate * weight for rate, weight in zip(rates.values(), weights)) / sum(weights),))
+        return ways
+
+    def totals(self) -> dict[int, float]:
+        """Each count over all the rows: its column's total, or the rollup's."""
+        return {j: whole for j, whole in self.wholes.items() if j in self._counts}
+
     def is_share(self, i: int, j: int) -> bool:
         """Whether a whole number there may be a percentage: a count of 47 is not "nearly half"."""
         return not self.names_known or j in self.share_columns or j in self._typed[i]
@@ -1151,6 +1680,20 @@ class _Results:
       of a returned rate, and of a column's total only where no row is
       named: "north made more than half" is not borne out by north's small
       share of the total;
+    - a sentence that says a side a column is named for is held to that
+      column: "most breached SLA" of an ``sla_breach_rate`` of 0.25 is not
+      borne out by the 0.75 that did not, nor by another column of the row,
+      and "most met SLA" is borne out by what is left of that rate and not
+      by the rate ("most did not breach" says no side: both, as before).
+      The side of a column whose name says none ("pct") is read from what
+      defines it in the query;
+    - a sentence that says a side and names no row, of a result with a rate
+      for each of several rows, is held to all of them together: the rate
+      over them, and not the one row that happens to fit. Unless it points
+      at a row some other way ("the worst department"; "last month" where
+      the rows are months), or the sentence before named one ("Dallas is
+      the outlier. Most of its requests breached SLA."), which it is then
+      held to;
     - one value against another ("twice as many", "halved", "half of
       north's") is two values of one row or of one column, between the
       named rows when several are named and from a named row to any other
@@ -1184,65 +1727,129 @@ class _Results:
         self._loose = some([*(v for v in cells if v not in shaped), *theirs], _DERIVATION_VALUES)
         self._told = list(told)
 
-    def bear_out(self, claim: _Claim, sentence: str) -> bool:
-        """Whether something returned makes ``claim`` true, where ``sentence`` says to look."""
+    def bear_out(self, claim: _Claim, sentence: str, before: str = "") -> bool:
+        """
+        Whether something returned makes ``claim`` true, where ``sentence``
+        says to look. ``before`` is the sentence ahead of it, for the row
+        an "its" may mean.
+        """
         low, high = claim.range()
         low, high = low - 1e-9, high + 1e-9
         named = [shape.named_in(_spoken(sentence)) for shape in self._shapes]
         picked = [rows or range(len(shape.numbers)) for shape, rows in zip(self._shapes, named)]
-        if claim.plurality and self._largest(named):
+        said = _side_said(sentence, claim.span, claim.tongue) if claim.kind == "share" else set()
+        if not any(shape.is_about(said) for shape in self._shapes):
+            # No column is named for that side: nothing says where to look.
+            said = set()
+        # The results a side is said of with no row named: held to all the
+        # rows together, and to the rows the sentence before named.
+        together = {
+            t: shape.named_in(_spoken(before))
+            for t, shape in enumerate(self._shapes)
+            if said and not named[t] and self._is_about_them_all(shape, claim, sentence, said)
+        }
+        if claim.plurality and self._largest(named, said):
             return True
-        if self._returned(claim, picked, low, high):
+        if self._returned(claim, picked, low, high, said, together):
             return True
         if not claim.of_whole:
             return any(low <= ratio <= high for ratio in self._against_each_other(named, picked))
-        if any(low <= share <= high for share in self._parts(named, picked)):
+        if any(low <= share <= high for share in self._parts(named, picked, said, together)):
             return True
-        return self._of_the_rows(sentence[claim.span[1]:], named, low, high)
+        return self._of_the_rows(sentence[claim.span[1]:], named, low, high, said)
 
-    def _returned(self, claim: _Claim, picked: list, low: float, high: float) -> bool:
+    @staticmethod
+    def _is_about_them_all(shape: _Shape, claim: _Claim, sentence: str, said: set) -> bool:
+        """
+        Whether a sentence that says a side and names no row of a result is
+        about all its rows together: there is a rate of that side for each
+        of several rows, every row is here, and nothing in the sentence
+        points at one of them.
+        """
+        if len(shape.numbers) < 2 or not shape.complete or not shape.is_about(said, rates=True):
+            return False
+        around = f"{sentence[: claim.span[0]]} {sentence[claim.span[1] :]}"
+        words = _SIDE_TONGUES.get(claim.tongue)
+        points, times = (words.points, words.times) if words else (_POINTS_AT_A_ROW, _POINTS_AT_A_TIME)
+        if points.search(around) or (shape.timed and times.search(around)):
+            return False
+        mentioned = {_singular(word) for word in re.findall(r"[^\W\d_]+", around.lower())}
+        if mentioned & shape.label_parts:
+            return False
+        return not mentioned & shape.label_words or bool(_OVER_THEM_ALL.search(around))
+
+    def _returned(self, claim: _Claim, picked: list, low: float, high: float, said: set, together: dict) -> bool:
         """A value that is the share (0.47, or 47) or the multiple (2.1) itself."""
         share = claim.kind == "share"
-        for shape, rows in zip(self._shapes, picked):
+        for t, (shape, rows) in enumerate(zip(self._shapes, picked)):
+            if t in together:
+                rows = together[t]
+                for j in shape.sides if share else ():
+                    itself, left = shape.bears_out(said, j)
+                    for rates in shape.overall(j):
+                        if itself and all(low <= rate <= high for rate in rates):
+                            return True
+                        if left and all(low <= 1 - rate <= high for rate in rates):
+                            return True
             for i, j, n in shape.cells(rows):
                 part = n if 0 < n < 1 else n / 100.0 if 1 < n <= 100 and shape.is_share(i, j) else None
-                if share and part is not None and low <= part <= high:
+                itself, left = shape.bears_out(said, j)
+                if itself and share and part is not None and low <= part <= high:
                     return True
                 # "Most met the target" and "four in five were on time" of a
                 # breach rate of 0.2: what is left of a rate, as "80%" is
                 # one step of arithmetic on it. Never what is left of one
                 # group's share of them all, which is the other groups.
-                if share and part is not None and low <= 1 - part <= high and j not in shape.shared_out:
+                if left and share and part is not None and low <= 1 - part <= high and j not in shape.shared_out:
                     return True
                 if not share and low <= n <= high and (not n.is_integer() or shape.is_ratio(i, j)):
                     return True
-        for n in (*self._loose, *self._told):
+        # The 100 a query multiplies a rate by is no share of anything.
+        for n in (*self._loose, *(n for n in self._told if n != 100)):
             if share and ((0 < n < 1 and low <= n <= high) or (1 < n <= 100 and low <= n / 100.0 <= high)):
                 return True
             if not share and low <= n <= high and not float(n).is_integer():
                 return True
         return False
 
-    def _parts(self, named: list, picked: list) -> T.Iterator[float]:
-        """Every share of a whole the results hold, among the rows ``picked``."""
-        across: list[tuple[int, float]] = []
+    def _parts(self, named: list, picked: list, said: set, together: dict) -> T.Iterator[float]:
+        """
+        Every share of a whole the results hold, among the rows ``picked``,
+        that may be of the side ``said``. Of a result in ``together``, the
+        shares of its counts over all the rows, and of the rows given there.
+        """
+        across: list[tuple[int, float, bool, bool]] = []
+
+        def of_another(shape: _Shape, j: int, n: float, of: int | None = None) -> tuple[bool, bool]:
+            # Held to a column, a rate is the share already and no part of a count.
+            return (False, False) if n < 1 and said else shape.bears_out(said, j, of)
+
         for t, (shape, rows) in enumerate(zip(self._shapes, picked)):
-            is_named = bool(named[t])
-            for i in rows:
-                values = list(shape.numbers[i].values())
+            is_named = bool(named[t]) or t in together
+            if t in together:
+                rows = together[t]
+            itself = {j for j in shape.tops if shape.bears_out(said, j)[0]}
+            for cells in (*(shape.numbers[i] for i in rows), *([shape.totals()] if t in together else [])):
+                values = sorted((n, j) for j, n in cells.items())
                 # Two values of one row: 1,400 late of 2,843, and the 1,443 that are not.
-                for a, b in itertools.combinations(values, 2):
-                    if a != b:
-                        yield min(a, b) / max(a, b)
-                        yield 1 - min(a, b) / max(a, b)
+                for (a, j), (b, of) in itertools.combinations(values, 2):
+                    part, left = of_another(shape, j, a, of)
+                    if a != b and part:
+                        yield a / b
+                    if a != b and left:
+                        yield 1 - a / b
                 if len(values) >= 3:
-                    yield from (n / sum(values) for n in values)
+                    yield from (n / sum(n for n, _ in values) for n, j in values if shape.bears_out(said, j)[0])
             for i, j, n in shape.cells(rows):
                 whole = shape.wholes.get(j)
+                part, left = shape.bears_out(said, j)
                 if whole and n < whole:
-                    yield n / whole
-                    if not is_named:
+                    if part:
+                        yield n / whole
+                    if left and not is_named:
                         yield 1 - n / whole
+                if not part:
+                    continue
                 if is_named and shape.whole_rows.get(j) == i:
                     # The row named is the whole: "of the 1,000 in total, half are north's".
                     yield from (other / n for cells in shape.numbers for other in (cells.get(j, 0),) if 0 < other < n)
@@ -1250,25 +1857,32 @@ class _Results:
                 # Two named rows, one column, the larger of them the largest
                 # there is: "north's 500 of the 1,000 for all plants".
                 for (i, j, a), (k, l, b) in itertools.combinations(shape.cells(rows), 2):
-                    if i != k and j == l and a != b and max(a, b) >= shape.tops.get(j, math.inf):
+                    if i != k and j == l and j in itself and a != b and max(a, b) >= shape.tops.get(j, math.inf):
                         yield min(a, b) / max(a, b)
                 # And the named rows together: "potholes and graffiti make up half".
                 for j, whole in shape.wholes.items():
-                    together = sum(shape.numbers[i].get(j, 0) for i in rows if shape.whole_rows.get(j) != i)
-                    if 0 < together < whole:
-                        yield together / whole
+                    joined = sum(shape.numbers[i].get(j, 0) for i in rows if shape.whole_rows.get(j) != i)
+                    if 0 < joined < whole and j in itself:
+                        yield joined / whole
             if not is_named:
                 for j, partials in shape.running.items():
-                    yield from (partial / shape.wholes[j] for partial in partials if partial < shape.wholes[j])
-            across += [(t, n) for _, _, n in shape.cells(rows)][:_DERIVATION_VALUES]
-            across += [(t, whole) for whole in shape.wholes.values()]
+                    if j in itself:
+                        yield from (partial / shape.wholes[j] for partial in partials if partial < shape.wholes[j])
+            # With a side said, a rate is no whole of another result's value either: 25 (%) is not 1 of 25.
+            rates = shape.rate_columns - shape.shared_out if said else ()
+            across += [(t, n, *of_another(shape, j, n)) for _, j, n in shape.cells(rows) if j not in rates][
+                :_DERIVATION_VALUES
+            ]
+            across += [(t, whole, *of_another(shape, j, whole)) for j, whole in shape.wholes.items() if j not in rates]
         # Two results, an earlier turn's values, the user's own numbers:
         # nothing says which is a part of which, so any two may be.
-        across += [(-1 - k, n) for k, n in enumerate(self._loose)]
-        for (t, a), (u, b) in itertools.combinations(across[: 2 * _DERIVATION_VALUES], 2):
-            if t != u and a != b:
-                yield min(a, b) / max(a, b)
-                yield 1 - min(a, b) / max(a, b)
+        across += [(-1 - k, n, True, True) for k, n in enumerate(self._loose)]
+        for one, other in itertools.combinations(across[: 2 * _DERIVATION_VALUES], 2):
+            (t, a, part, left), (u, b, _, _) = sorted((one, other), key=lambda value: value[1])
+            if t != u and a != b and part:
+                yield a / b
+            if t != u and a != b and left:
+                yield 1 - a / b
 
     def _against_each_other(self, named: list, picked: list) -> T.Iterator[float]:
         """
@@ -1299,27 +1913,33 @@ class _Results:
                     yield a / b
                     yield b / a
 
-    def _of_the_rows(self, after: str, named: list, low: float, high: float) -> bool:
+    def _of_the_rows(self, after: str, named: list, low: float, high: float, said: set) -> bool:
         """Whether that share of some result's rows exists: "half of the districts" of ten rows."""
         words = {_singular(word) for word in re.findall(r"[^\W\d_]+", after.lower())[:5]}
         for shape in self._shapes:
             rows = shape.row_count
             if rows < 2:
                 continue
-            if not words & shape.label_words and (words & shape.measure_words or any(named)):
+            # A share said of a side a column is of is a share of what the
+            # column counts, unless the words say it is of the rows.
+            if not words & shape.label_words and (said or words & shape.measure_words or any(named)):
                 continue
             if max(1, math.ceil(low * rows)) <= min(rows - 1, math.floor(high * rows)):
                 return True
         return False
 
-    def _largest(self, named: list) -> bool:
+    def _largest(self, named: list, said: set) -> bool:
         """Whether "most" may mean the largest group: a named row that is its column's, or several rows and none named."""
         if not any(named):
-            return any(len(shape.numbers) > 1 for shape in self._shapes)
+            # "Most breached SLA" of a breach rate for each group is about the rate.
+            rates = any(shape.is_about(said, rates=True) for shape in self._shapes)
+            return not rates and any(len(shape.numbers) > 1 for shape in self._shapes)
         # Of counts, or of the parts of a whole: the group with the highest
         # rate is not where most of anything is.
         return any(
-            n >= shape.peaks.get(j, math.inf) and (j in shape.shared_out or (n >= 1 and j not in shape.share_columns))
+            n >= shape.peaks.get(j, math.inf)
+            and (j in shape.shared_out or (n >= 1 and j not in shape.share_columns))
+            and shape.bears_out(said, j)[0]
             for shape, rows in zip(self._shapes, named)
             for _, j, n in shape.cells(rows)
         )
@@ -1491,14 +2111,17 @@ def unsupported_numbers(
     told = [*stated_numbers(handed), *stated]
     pool = [*cells, *totals, *theirs, *told]
     results = _Results(tables, cells, theirs, told) if tables is not None else None
+    before = ""
     for sentence in _CLAIM_SENTENCE_END.split(text):
+        # The sentence ahead of this one; never a row of a table the answer prints.
+        ahead, before = before, sentence if sentence.strip() and not sentence.lstrip().startswith("|") else before
         for claim in _claims(sentence):
             if claim.said_in(said) or claim.written in out:
                 continue
             if claim.quantifier and not cells:
                 continue
             if results is not None:
-                borne_out = results.bear_out(claim, sentence)
+                borne_out = results.bear_out(claim, sentence, ahead)
             elif claim.of_whole:
                 borne_out = _borne_out(claim, pool, of_a_whole, row_counts)
             else:

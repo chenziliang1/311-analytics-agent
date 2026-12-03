@@ -150,15 +150,20 @@ class TenantRoleReport:
         )
 
 
-def _count(engine, **run_as) -> tuple[Seen | None, str | None]:
+def _count(engine, said: bool = True, **run_as) -> tuple[Seen | None, str | None]:
     """
     Through :func:`~agent_app.sql_utils.fetch_rows`, the function a user's
     query runs through: the same switch to the role, the same rolled-back
     transaction, the same return to the internal role or discarded connection.
+
+    :param said: Whether a failure comes back as the database said it, for
+        the audit log, or as what failed and its code only, for a report
+        anyone may read: the database's sentence names the role and the
+        warehouse.
     """
     result = sql_utils.fetch_rows(engine, TENANTS, 1, **run_as)
     if result.error:
-        return None, result.error
+        return None, result.error if said else result.failure
     row = result.rows[0] if result.rows else (0, 0)
     return Seen(int(row[0] or 0), int(row[1] or 0)), None
 
@@ -180,7 +185,7 @@ def check_tenant_roles(engine, access: TenantAccess, internal_engine=None) -> Te
     if access.unscoped:
         if access.connection_role is None:
             return TenantRoleReport(enabled=False, unscoped=True)
-        seen, error = _count(engine)
+        seen, error = _count(engine, said=False)
         if error:
             return TenantRoleReport(enabled=False, unscoped=True, error=f"the connection's own count failed: {error}")
         return TenantRoleReport(enabled=False, unscoped=True, service_tenants=seen.tenants, unscoped_sees=seen)
@@ -195,12 +200,12 @@ def check_tenant_roles(engine, access: TenantAccess, internal_engine=None) -> Te
         logins.setdefault(access.default_role, []).append("(default)")
 
     reference_engine = internal_engine if access.internal_connection else engine
-    service, error = _count(reference_engine, **access.internal_run_as)
+    service, error = _count(reference_engine, said=False, **access.internal_run_as)
     if error:
         return TenantRoleReport(enabled=True, error=f"the {access.internal_role_label}'s own count failed: {error}")
     login_sees, login_takes_internal = None, None
     if access.login_role is not None:
-        login_sees, error = _count(engine)
+        login_sees, error = _count(engine, said=False)
         if error:
             return TenantRoleReport(enabled=True, error=f"the login role's count failed: {error}")
     if access.internal_connection:
@@ -215,7 +220,7 @@ def check_tenant_roles(engine, access: TenantAccess, internal_engine=None) -> Te
             outcome = SERVICE_ROLE if same_role(role, access.internal_role) else CROSS_TENANT_ROLE
             checks.append(RoleCheck(role, names, outcome, problem=True))
             continue
-        seen, error = _count(engine, role=role, restore_role=access.connection_role)
+        seen, error = _count(engine, said=False, role=role, restore_role=access.connection_role)
         if error:
             check = RoleCheck(role, names, CANNOT_TAKE, error=error, problem=True)
         elif seen.tenants == 0:

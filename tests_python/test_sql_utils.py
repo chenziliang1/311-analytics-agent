@@ -27,6 +27,39 @@ from agent_app.sql_utils import (
 import pytest
 
 
+class TestFailure:
+    """What a failed query is in a log anyone may read: what failed and the database's code."""
+
+    def test_it_is_the_kind_and_the_code_and_never_the_sentence(self):
+        from agent_app.sql_utils import QueryRows
+
+        said = "090073 (22000): Warehouse 'SHOP_WH' cannot be resumed because resource monitor 'SHOP_CAP' has exceeded its quota."
+        assert QueryRows([], [], False, error=said, unavailable=True, code="090073").failure == "warehouse unavailable, 090073"
+        assert QueryRows([], [], False, error="cancelled", timed_out=True, code="000630").failure == "timed out, 000630"
+        assert QueryRows([], [], False, error="no route to host", transient=True).failure == "connection failed"
+        assert QueryRows([], [], False, error="Role 'SHOP_ADMIN' does not exist", code="002043").failure == "query failed, 002043"
+        assert QueryRows(["n"], [[1]], False).failure is None
+
+    def test_the_code_is_the_databases_own(self):
+        from agent_app.sql_utils import _code
+
+        class Orig:
+            def __init__(self, **said):
+                self.__dict__.update(said)
+
+        assert _code("snowflake", Orig(errno=90073)) == "090073"
+        assert _code("snowflake", Orig(errno=606)) == "000606"
+        assert _code("postgresql", Orig(pgcode="57014", errno=90073)) == "57014"
+        # Nothing that is not a code: a driver's own message there is the sentence again.
+        assert _code("snowflake", Orig(errno=None)) is None
+        assert _code("snowflake", None) is None
+        assert _code("postgresql", Orig(pgcode="relation widget does not exist")) is None
+
+    def test_a_query_sqlite_refuses_has_no_code(self, engine):
+        result = fetch_rows(engine, "SELECT nope FROM widget", 10)
+        assert "nope" in result.error and result.failure == "query failed"
+
+
 class TestRunAsRole:
     def test_snowflake_switches_and_restores(self):
         assert role_statements("snowflake", "SHOP_PLANT_NORTH", "SHOP_RO") == (
